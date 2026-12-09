@@ -1,0 +1,62 @@
+#include "vkm_network/detail/sip_hash.h"
+
+#include "vkm_network/detail/little_endian.h"
+
+namespace Vkm::Network {
+
+namespace {
+
+uint64_t rotateLeft(uint64_t value, int bits) {
+    return (value << bits) | (value >> (64 - bits));
+}
+
+void sipRound(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) {
+    v0 += v1;
+    v1 = rotateLeft(v1, 13);
+    v1 ^= v0;
+    v0 = rotateLeft(v0, 32);
+    v2 += v3;
+    v3 = rotateLeft(v3, 16);
+    v3 ^= v2;
+    v0 += v3;
+    v3 = rotateLeft(v3, 21);
+    v3 ^= v0;
+    v2 += v1;
+    v1 = rotateLeft(v1, 17);
+    v1 ^= v2;
+    v2 = rotateLeft(v2, 32);
+}
+
+} // namespace
+
+uint64_t sipHash24(uint64_t k0, uint64_t k1, const uint8_t* data, size_t size) {
+    uint64_t v0 = 0x736f6d6570736575ull ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dull ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ull ^ k0;
+    uint64_t v3 = 0x7465646279746573ull ^ k1;
+
+    const size_t whole = size - size % 8;
+    for (size_t at = 0; at < whole; at += 8) {
+        const uint64_t word = readLittleEndian<uint64_t>(data + at);
+        v3 ^= word;
+        sipRound(v0, v1, v2, v3);
+        sipRound(v0, v1, v2, v3);
+        v0 ^= word;
+    }
+
+    // The tail, with the length's low byte in the top one.
+    uint64_t last = static_cast<uint64_t>(size & 0xFFu) << 56;
+    for (size_t at = whole; at < size; ++at) {
+        last |= static_cast<uint64_t>(data[at]) << (8 * (at - whole));
+    }
+    v3 ^= last;
+    sipRound(v0, v1, v2, v3);
+    sipRound(v0, v1, v2, v3);
+    v0 ^= last;
+
+    v2 ^= 0xFFu;
+    for (int round = 0; round < 4; ++round) sipRound(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+} // namespace Vkm::Network
