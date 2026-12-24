@@ -95,7 +95,7 @@ More: [the bit stream and the coders](docs/how-it-works.md#the-bit-stream-and-th
 ## Rules that hold everywhere
 
 - **Two builds can always refuse each other with a reason.** A guest that speaks another protocol, or another version of the wire, is refused in datagrams that every version reads.
-- **The token is not encryption.** The token on every datagram proves that the sender hears what is sent to its address. It hides nothing and signs nothing.
+- **The token is not encryption.** The token on every datagram after the join proves that the sender hears what is sent to its address. It hides nothing and signs nothing.
 - **The wire is the same on every machine.** Numbers are little-endian, and the coders give the same bits everywhere. This holds when the library is built by its own CMake and without link-time optimization; [how it works](docs/how-it-works.md#the-same-bits-on-every-machine) says what can break it.
 - **Only `update` moves the clock.** A time-out, a keep-alive and a repeated Hello count the seconds that `update` is given, and not the time between its calls. No thread of the library runs between its calls.
 - **A call that a header rules out is the caller's error.** It is asserted, with the reason. Where asserts are off, a call is refused instead when a time, a backlog, or a coder's range, low end, step or span, is not allowed, when the peer is not the host's, and when it answers a `Join` or refuses a payload too late. A refused call changes nothing, returns false, `NO_PEER`, zero or the code that NaN gets, and logs the same reason at Error. Null pointers, a coder's width and what `UdpSocket::send` asks for are only asserted.
