@@ -38,10 +38,10 @@ while (host.poll(event)) {
             break;
         case Host::Event::Kind::Payload: read(event.bytes); break;
         case Host::Event::Kind::Message: read(event.bytes); break;  // each one once, in order
-        case Host::Event::Kind::Leave:   forget(event.peer); break; // event.ending says how
+        case Host::Event::Kind::Leave:   peer = NO_PEER; break;     // event.ending says how
     }
 }
-host.send(peer, payload.data(), payload.size());
+if (peer != NO_PEER) host.send(peer, payload.data(), payload.size());
 
 // The guest. It updates and polls in the same way.
 Guest guest;
