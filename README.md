@@ -109,7 +109,7 @@ Add the repository as a submodule:
 git submodule add https://github.com/V-KMilev/vkmNetwork.git modules/vkmNetwork
 ```
 
-Then `add_subdirectory` it, after the two targets it needs and does not bring: `glm`, whose types are in its API, and `vkm_log`, which it logs through. The build stops and says so when one of them is missing. Link `vkm_network`, a static library that can also be linked into a shared library of your own. Include headers by the library's folder, and find everything in `Vkm::Network`:
+Then `add_subdirectory` it, after the two targets it needs and does not bring: `glm`, whose types are in its API, and `vkm_log` of [vkmLog](https://github.com/V-KMilev/vkmLog), which it logs through. The build stops and says so when one of them is missing. Link `vkm_network`, a static library that can also be linked into a shared library of your own. Include headers by the library's folder, and find everything in `Vkm::Network`:
 
 ```cpp
 #include "vkm_network/host.h"
