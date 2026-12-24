@@ -107,7 +107,7 @@ A window is as long as a guest tries to join, `TIMEOUT_SECONDS`. A token proves 
 The coders give the same codes on every machine when the library is built by its own CMake, without link-time optimization.
 
 - **They use only operations that IEEE 754 rounds exactly:** +, -, *, /, `sqrt`, `llround` and comparisons.
-- **They are compiled only in the library's own sources,** with `-fno-fast-math -ffp-contract=off` after any flag of the consumer's. No public header computes with a float: `writeF32` and `readF32` only copy its bits.
+- **They are compiled only in the library's own sources,** with `-fno-fast-math -ffp-contract=off` after any flag of the consumer's. No public header computes a float that goes on the wire: `writeF32` and `readF32` only copy its bits.
 - **They call no inline float function of glm or the standard library.** The linker could take a consumer's copy of such a function, compiled under the consumer's flags. The rest of the library keeps to this too, and a test reads the built library to check it.
 
 Two things in a consumer's build can still reach them:
