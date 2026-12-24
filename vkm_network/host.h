@@ -154,7 +154,7 @@ class Host {
         /**
          * @brief Let @p peer, known to be busy, be silent for @p seconds before it leaves.
          *
-         * Send a silent peer fewer than 32768 packets. Past half of the sequence numbers, it takes new packets for old ones.
+         * Send a silent peer fewer than 32767 packets. Past half of the sequence numbers, it takes new packets for old ones.
          *
          * @param peer    One of this Host's peers (asserted).
          * @param seconds Finite and at least TIMEOUT_SECONDS (asserted).
