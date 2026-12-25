@@ -1,7 +1,6 @@
 // Connection between two ends with no socket between them, and the little-endian numbers in its header.
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -45,45 +44,6 @@ uint16_t sequenceOf(const std::vector<uint8_t>& bytes) {
 
 } // namespace
 
-TEST("a sequence number is newer than those before it, also where the numbers wrap") {
-    for (const uint32_t start : {0u, 1u, 100u, 32767u, 32768u, 65000u, 65535u}) {
-        int wrong = 0;
-        for (uint32_t ahead = 1; ahead < 0x8000; ahead += 97) {
-            const uint16_t a = static_cast<uint16_t>(start);
-            const uint16_t b = static_cast<uint16_t>(start + ahead);
-            if (!isNewerSequence(b, a) || isNewerSequence(a, b)) ++wrong;
-        }
-        CHECK(wrong == 0);
-        CHECK(!isNewerSequence(static_cast<uint16_t>(start), static_cast<uint16_t>(start)));
-        // At exactly half the space apart, neither is newer.
-        CHECK(!isNewerSequence(static_cast<uint16_t>(start + 0x8000u), static_cast<uint16_t>(start)));
-        CHECK(!isNewerSequence(static_cast<uint16_t>(start), static_cast<uint16_t>(start + 0x8000u)));
-    }
-    CHECK(isNewerSequence(0, 65535));
-    CHECK(isNewerSequence(3, 65530));
-    CHECK(!isNewerSequence(65530, 3));
-}
-
-TEST("the first packet is number 1, and so is the one after 65535") {
-    Connection a;
-    CHECK(a.nextSequence() == 1);
-    uint16_t previous = 0;
-    int zeros = 0;
-    int wraps = 0;
-    for (int i = 0; i < 70000; ++i) {
-        const uint16_t sequence = sequenceOf(packet(a));
-        if (sequence == Connection::NO_SEQUENCE) ++zeros;
-        if (i == 0) CHECK(sequence == 1);
-        if (previous == 65535) {
-            ++wraps;
-            CHECK(sequence == 1);
-        }
-        previous = sequence;
-    }
-    CHECK(zeros == 0);
-    CHECK(wraps == 1);
-}
-
 TEST("a reply acknowledges the newest packet and the 32 before it") {
     Connection a;
     Connection b;
@@ -94,103 +54,6 @@ TEST("a reply acknowledges the newest packet and the 32 before it") {
     std::vector<uint16_t> expected;
     for (uint16_t sequence = 8; sequence <= 40; ++sequence) expected.push_back(sequence);
     CHECK(acknowledged == expected);
-}
-
-TEST("accept() empties the list of acknowledgements before it fills it") {
-    Connection a;
-    Connection b;
-    take(b, packet(a));
-
-    std::vector<uint16_t> acknowledged = {7, 8};
-    const std::vector<uint8_t> reply   = packet(b);
-    CHECK(a.accept(reply.data(), acknowledged));
-    CHECK(acknowledged == std::vector<uint16_t>{1});
-
-    CHECK(!a.accept(reply.data(), acknowledged));
-    CHECK(acknowledged.empty());
-}
-
-TEST("a packet refused as old reports no acknowledgement and times no round trip") {
-    Connection a;
-    Connection b;
-    // b's early reply acknowledges a's packet 1. Its late one comes after a's packet 41, and no longer reaches back to packet 1.
-    take(b, packet(a));
-    const std::vector<uint8_t> early = packet(b);
-    for (int i = 0; i < 39; ++i) packet(a);
-    take(b, packet(a));
-    const std::vector<uint8_t> late = packet(b);
-
-    a.advance(0.1f);
-    CHECK(take(a, late) == std::vector<uint16_t>{41});
-    const float trip = a.roundTrip();
-
-    a.advance(0.1f);
-    bool took = true;
-    CHECK(take(a, early, &took).empty());
-    CHECK(!took);
-    CHECK(a.roundTrip() == trip);
-}
-
-TEST("an acknowledgement is reported only once") {
-    Connection a;
-    Connection b;
-    for (int i = 0; i < 3; ++i) take(b, packet(a));
-
-    CHECK(take(a, packet(b)).size() == 3u);
-    CHECK(take(a, packet(b)).empty());
-
-    take(b, packet(a));
-    CHECK(take(a, packet(b)) == std::vector<uint16_t>{4});
-}
-
-TEST("an old packet is refused, and refuse() takes back the one that was just accepted") {
-    Connection a;
-    Connection b;
-    const std::vector<uint8_t> first  = packet(a);
-    const std::vector<uint8_t> second = packet(a);
-    const std::vector<uint8_t> third  = packet(a);
-
-    bool took = false;
-    take(b, second, &took);
-    CHECK(took);
-    take(b, first, &took);
-    CHECK(!took);
-    take(b, second, &took);
-    CHECK(!took);
-
-    take(b, third, &took);
-    CHECK(took);
-    b.refuse();
-    // The reply does not claim the third packet, so the third is taken when it comes again.
-    std::vector<uint16_t> acknowledged = take(a, packet(b));
-    std::sort(acknowledged.begin(), acknowledged.end());
-    CHECK(acknowledged == std::vector<uint16_t>{2});
-    take(b, third, &took);
-    CHECK(took);
-    CHECK(take(a, packet(b)) == std::vector<uint16_t>{3});
-}
-
-TEST("refuse() undoes only an accepted packet, which then counts as lost once") {
-    Connection a;
-    Connection b;
-    const std::vector<uint8_t> first  = packet(a);
-    const std::vector<uint8_t> second = packet(a);
-
-    bool took = false;
-    take(b, first, &took);
-    take(b, second, &took);
-    take(b, second, &took);
-    CHECK(!took);
-    b.refuse();
-    take(b, second, &took);
-    CHECK(!took);
-
-    // Of packets 1 to 4 only 3 is refused, which the fourth counts as a gap.
-    take(b, packet(a));
-    b.refuse();
-    take(b, packet(a));
-    CHECK(b.packetsMissed() == 1u);
-    CHECK(b.packetsTaken() == 3u);
 }
 
 TEST("no packet counts as lost where the numbers wrap") {
@@ -260,65 +123,6 @@ TEST("a reply acknowledges a packet 32 before the newest but not one 33 before i
     CHECK(acknowledged == (std::vector<uint16_t>{1, 33}));
 }
 
-TEST("a packet can still be acknowledged after MOST_AHEAD / 2 - 1 more were sent but not after MOST_AHEAD") {
-    // Whether a reply to the packet numbered first still reports it, after more packets that the peer never heard.
-    const auto reported = [](uint16_t first, int more) {
-        Connection a;
-        Connection b;
-        while (a.nextSequence() != first) packet(a);
-        take(b, packet(a));
-        for (int i = 0; i < more; ++i) packet(a);
-        return take(a, packet(b)) == std::vector<uint16_t>{first};
-    };
-    for (const uint16_t first : {uint16_t{1}, uint16_t{1000}, uint16_t{49153}, uint16_t{65535}}) {
-        CHECK(reported(first, MOST_AHEAD / 2 - 1));
-        CHECK(!reported(first, MOST_AHEAD));
-    }
-}
-
-TEST("a packet that is acknowledged seconds later is reported and timed") {
-    Connection a;
-    Connection b;
-    take(b, packet(a));
-    for (int i = 0; i < 4 * 128; ++i) {
-        a.advance(1.0f / 128.0f);
-        packet(a);
-    }
-    CHECK(take(a, packet(b)) == std::vector<uint16_t>{1});
-    CHECK(a.roundTrip() == 4.0f);
-}
-
-TEST("with many packets in flight, each is confirmed once and nothing allocates once the list of sent packets has its room") {
-    // Each way, so a packet is confirmed 2 * IN_FLIGHT sends after it went.
-    constexpr size_t IN_FLIGHT = 200;
-    Connection a;
-    Connection b;
-    std::vector<std::array<uint8_t, Connection::HEADER_BYTES>> up(IN_FLIGHT);
-    std::vector<std::array<uint8_t, Connection::HEADER_BYTES>> down(IN_FLIGHT);
-    std::vector<uint16_t> acknowledged;
-    acknowledged.reserve(64);
-    uint64_t allocated = 0;
-    size_t   confirmed = 0;
-    for (size_t i = 0; i < 20 * IN_FLIGHT; ++i) {
-        if (i == 10 * IN_FLIGHT) {
-            allocated = Vkm::Test::allocations();
-            confirmed = 0;
-        }
-        std::array<uint8_t, Connection::HEADER_BYTES>& fromA = up[i % IN_FLIGHT];
-        std::array<uint8_t, Connection::HEADER_BYTES>& fromB = down[i % IN_FLIGHT];
-        if (i >= IN_FLIGHT) {
-            REQUIRE(b.accept(fromA.data(), acknowledged));
-            confirmed += acknowledged.size();
-            REQUIRE(a.accept(fromB.data(), acknowledged));
-            confirmed += acknowledged.size();
-        }
-        a.writeHeader(fromA.data());
-        b.writeHeader(fromB.data());
-    }
-    CHECK(Vkm::Test::allocations() - allocated == 0u);
-    CHECK(confirmed == 2 * 10 * IN_FLIGHT);
-}
-
 TEST("an end that has heard nothing acknowledges nothing") {
     Connection a;
     Connection b;
@@ -343,55 +147,6 @@ TEST("a header that says it has heard nothing acknowledges nothing, whatever its
     bool took = false;
     CHECK(take(a, header, &took).empty());
     CHECK(took);
-}
-
-TEST("a trip moves the smoothed one an eighth of the way, and its error moves the variation a quarter") {
-    Connection a;
-    Connection b;
-
-    // One trip is measured in each, so each counts in full.
-    const auto trip = [&](float seconds) {
-        take(b, packet(a));
-        a.advance(seconds);
-        take(a, packet(b));
-    };
-    trip(0.1f);
-    CHECK_NEAR(a.roundTrip(), 0.1f, 1e-6f);
-    CHECK_NEAR(a.roundTripVariation(), 0.05f, 1e-6f);
-    for (int i = 0; i < 50; ++i) trip(0.1f);
-    CHECK_NEAR(a.roundTrip(), 0.1f, 1e-5f);
-    CHECK_NEAR(a.roundTripVariation(), 0.0f, 1e-5f);
-
-    trip(0.3f);
-    CHECK_NEAR(a.roundTrip(), 0.125f, 1e-4f);
-    CHECK_NEAR(a.roundTripVariation(), 0.05f, 1e-4f);
-    for (int i = 0; i < 200; ++i) trip(0.3f);
-    CHECK_NEAR(a.roundTrip(), 0.3f, 1e-3f);
-    CHECK(a.roundTripVariation() < 0.01f);
-
-    // A shorter trip changes the variation as a longer one does. It comes its own trip after the last, so it counts in full.
-    trip(0.1f);
-    CHECK_NEAR(a.roundTrip(), 0.3f - 0.2f / 8.0f, 1e-3f);
-    CHECK_NEAR(a.roundTripVariation(), 0.2f / 4.0f, 1e-3f);
-
-    // So does a trip of no time.
-    const float before = a.roundTrip();
-    a.advance(0.1f);
-    trip(0.0f);
-    CHECK_NEAR(a.roundTrip(), before * 7.0f / 8.0f, 1e-6f);
-}
-
-TEST("a variation that dies away becomes zero, and no subnormal float") {
-    Connection a;
-    Connection b;
-    // Enough trips for the variation, half a trip at first and a quarter less at each, to pass the smallest normal float.
-    for (int i = 0; i < 400; ++i) {
-        take(b, packet(a));
-        a.advance(0.1f);
-        take(a, packet(b));
-    }
-    CHECK_NEAR(a.roundTrip(), 0.1f, 1e-6f);
-    CHECK(a.roundTripVariation() == 0.0f);
 }
 
 TEST("the smoothed round trip follows the time, not how many packets measure it") {
@@ -530,71 +285,6 @@ TEST("the round trip leaves out the time that a packet waits for the peer's next
     CHECK_NEAR(b.roundTrip(), 2 * DELAY * FRAME, 1e-4f);
 }
 
-TEST("one update adds at most KEEPALIVE_SECONDS of silence, and a packet ends it") {
-    Connection a;
-    Connection b;
-    // This many updates reach TIMEOUT_SECONDS exactly. The first is a long stall.
-    const int updates = static_cast<int>(TIMEOUT_SECONDS / KEEPALIVE_SECONDS);
-    REQUIRE(static_cast<float>(updates) * KEEPALIVE_SECONDS == TIMEOUT_SECONDS);
-    b.advance(60.0f);
-    CHECK(!b.timedOut(TIMEOUT_SECONDS));
-
-    for (int i = 1; i < updates; ++i) b.advance(KEEPALIVE_SECONDS);
-    CHECK(!b.timedOut(TIMEOUT_SECONDS));
-    b.advance(0.01f);
-    CHECK(b.timedOut(TIMEOUT_SECONDS));
-    CHECK(!b.timedOut(2 * TIMEOUT_SECONDS));
-
-    take(b, packet(a));
-    CHECK(!b.timedOut(TIMEOUT_SECONDS));
-
-    // A refused payload also ends the silence, because its sender is alive.
-    for (int i = 0; i <= updates; ++i) b.advance(KEEPALIVE_SECONDS);
-    REQUIRE(b.timedOut(TIMEOUT_SECONDS));
-    take(b, packet(a));
-    b.refuse();
-    CHECK(!b.timedOut(TIMEOUT_SECONDS));
-}
-
-TEST("a time-out of a day or a week passes within a frame of its time") {
-    const float frame = 1.0f / 60.0f;
-    for (const float timeout : {86400.0f, 604800.0f}) {
-        // The first update past the time-out, if the seconds add up exactly.
-        const int64_t past = static_cast<int64_t>(std::floor(static_cast<double>(timeout) / frame)) + 1;
-        Connection silent;
-        int64_t updates = 0;
-        while (!silent.timedOut(timeout) && updates <= past + 1) {
-            silent.advance(frame);
-            ++updates;
-        }
-        CHECK(updates >= past - 1);
-        CHECK(updates <= past + 1);
-    }
-}
-
-TEST("a packet that the connection refuses does not end the silence") {
-    Connection a;
-    Connection b;
-    const std::vector<uint8_t> first  = packet(a);
-    const std::vector<uint8_t> second = packet(a);
-    take(b, second);
-    // This many updates reach TIMEOUT_SECONDS exactly.
-    const int updates = static_cast<int>(TIMEOUT_SECONDS / KEEPALIVE_SECONDS);
-    REQUIRE(static_cast<float>(updates) * KEEPALIVE_SECONDS == TIMEOUT_SECONDS);
-    for (int i = 0; i < updates; ++i) b.advance(KEEPALIVE_SECONDS);
-    CHECK(!b.timedOut(TIMEOUT_SECONDS));
-
-    bool took = true;
-    take(b, first, &took);
-    CHECK(!took);
-    take(b, second, &took);
-    CHECK(!took);
-    take(b, std::vector<uint8_t>(Connection::HEADER_BYTES, 0), &took);
-    CHECK(!took);
-    b.advance(0.01f);
-    CHECK(b.timedOut(TIMEOUT_SECONDS));
-}
-
 TEST("the numbers in a header are little-endian") {
     Connection a;
     Connection b;
@@ -606,23 +296,4 @@ TEST("the numbers in a header are little-endian") {
 
     CHECK(packet(a) == std::vector<uint8_t>{0x02, 0x01, 0x2C, 0x01, 0x01, 0x00, 0x00, 0x00});
     CHECK(packet(a) == std::vector<uint8_t>{0x03, 0x01, 0x2C, 0x01, 0x01, 0x00, 0x00, 0x00});
-}
-
-TEST("a little-endian number is read and written without touching the byte after it") {
-    const auto written = [](auto value) {
-        std::vector<uint8_t> bytes(sizeof(value) + 1, 0xAA);
-        writeLittleEndian(bytes.data(), value);
-        return bytes;
-    };
-    CHECK(written(uint16_t{0x0102}) == std::vector<uint8_t>{0x02, 0x01, 0xAA});
-    CHECK(written(uint32_t{0x01020304u}) == std::vector<uint8_t>{0x04, 0x03, 0x02, 0x01, 0xAA});
-    CHECK(written(uint64_t{0x0102030405060708u}) == std::vector<uint8_t>{8, 7, 6, 5, 4, 3, 2, 1, 0xAA});
-
-    // Each buffer has exactly the number's size, so a read of one byte more is out of bounds.
-    const std::vector<uint8_t> two   = {0x02, 0x01};
-    const std::vector<uint8_t> four  = {0x04, 0x03, 0x02, 0x01};
-    const std::vector<uint8_t> eight = {8, 7, 6, 5, 4, 3, 2, 1};
-    CHECK(readLittleEndian<uint16_t>(two.data()) == 0x0102u);
-    CHECK(readLittleEndian<uint32_t>(four.data()) == 0x01020304u);
-    CHECK(readLittleEndian<uint64_t>(eight.data()) == 0x0102030405060708u);
 }

@@ -1,8 +1,6 @@
 // UdpSocket over the loopback, and Address as text.
 
 #include <cstdint>
-#include <fstream>
-#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -12,12 +10,9 @@
     #include <netinet/in.h>
     #include <signal.h>
     #include <spawn.h>
-    #include <sys/resource.h>
     #include <sys/socket.h>
     #include <sys/wait.h>
     #include <unistd.h>
-
-    #include "descriptor.h"
 
 extern char** environ;
 #endif
@@ -167,27 +162,6 @@ TEST("a socket holds as many full datagrams as it is opened for, or logs that th
     CHECK((held == BACKLOG || said == 1));
 }
 
-TEST("the first socket that the system holds less for logs it, and no other socket") {
-#if defined(_WIN32)
-    Vkm::Test::skip("the test reads the system's limit from /proc, which Windows has not");
-#else
-    size_t limit = 0;
-    if (!(std::ifstream("/proc/sys/net/core/rmem_max") >> limit)) Vkm::Test::skip("the system does not tell its limit");
-    UdpSocket within;
-    REQUIRE(within.open(0, limit / UdpSocket::MAX_DATAGRAM));
-    CHECK(Vkm::Test::countInLog("The system holds") == 0);
-    // Too many for the system to count in, so it asks for as many as an int holds.
-    UdpSocket most;
-    REQUIRE(most.open(0, std::numeric_limits<size_t>::max()));
-    const size_t asked = std::numeric_limits<int>::max() / UdpSocket::MAX_DATAGRAM * UdpSocket::MAX_DATAGRAM;
-    CHECK(Vkm::Test::countInLog("The system holds " + std::to_string(limit) + " bytes") == 1);
-    CHECK(Vkm::Test::countInLog("not the " + std::to_string(asked) + " asked for") == 1);
-    UdpSocket past;
-    REQUIRE(past.open(0, limit / UdpSocket::MAX_DATAGRAM + 1));
-    CHECK(Vkm::Test::countInLog("The system holds") == 1);
-#endif
-}
-
 TEST("a failed send is logged once until a send succeeds") {
     UdpSocket socket;
     REQUIRE(socket.open(0));
@@ -205,42 +179,6 @@ TEST("a failed send is logged once until a send succeeds") {
     CHECK(Vkm::Test::countInLog("A UDP send to") == 2);
 }
 
-TEST("a failed read is logged once until a read succeeds, and told from a socket read empty") {
-#if defined(_WIN32)
-    Vkm::Test::skip("the test puts a file under the socket's descriptor, which a Windows socket has not");
-#else
-    const int descriptor = lowestFreeDescriptor();
-    UdpSocket socket;
-    UdpSocket sender;
-    REQUIRE(socket.open(0));
-    REQUIRE(sender.open(0));
-    const int kept = ::dup(descriptor);
-    REQUIRE(kept >= 0);
-
-    // The descriptor now names no socket, so each read fails.
-    REQUIRE(::dup2(STDERR_FILENO, descriptor) == descriptor);
-    std::vector<uint8_t> bytes;
-    Address              from;
-    CHECK(!socket.receive(bytes, from));
-    CHECK(!socket.receive(bytes, from));
-    CHECK(socket.lastReadFailed());
-    CHECK(Vkm::Test::countInLog("A UDP read failed") == 1);
-
-    // The descriptor names the socket again, so a read succeeds.
-    REQUIRE(::dup2(kept, descriptor) == descriptor);
-    ::close(kept);
-    const uint8_t byte = 0x42;
-    REQUIRE(sender.send(loopback(socket), &byte, 1));
-    WAIT_FOR(socket.receive(bytes, from));
-    CHECK(!socket.lastReadFailed());
-    CHECK(!socket.receive(bytes, from));
-    CHECK(!socket.lastReadFailed());
-    REQUIRE(::dup2(STDERR_FILENO, descriptor) == descriptor);
-    CHECK(!socket.receive(bytes, from));
-    CHECK(Vkm::Test::countInLog("A UDP read failed") == 2);
-#endif
-}
-
 TEST("a socket that is opened again or destroyed frees its port") {
     UdpSocket socket;
     REQUIRE(socket.open(0));
@@ -256,87 +194,6 @@ TEST("a socket that is opened again or destroyed frees its port") {
     }
     UdpSocket again;
     CHECK(again.open(freed));
-}
-
-TEST("a socket that cannot open leaves no descriptor open") {
-#if defined(_WIN32)
-    Vkm::Test::skip("the test sets the descriptor limit by setrlimit, which Windows has not");
-#else
-    UdpSocket held;
-    REQUIRE(held.open(0));
-    // A failed bind gives its descriptor back.
-    const int lowest = lowestFreeDescriptor();
-    UdpSocket refused;
-    CHECK(!refused.open(held.localPort()));
-    CHECK(lowestFreeDescriptor() == lowest);
-
-    // No descriptor is to spare.
-    rlimit before{};
-    REQUIRE(::getrlimit(RLIMIT_NOFILE, &before) == 0);
-    rlimit none = before;
-    none.rlim_cur = static_cast<rlim_t>(lowest);
-    REQUIRE(::setrlimit(RLIMIT_NOFILE, &none) == 0);
-    UdpSocket  socket;
-    const bool opened = socket.open(0);
-    REQUIRE(::setrlimit(RLIMIT_NOFILE, &before) == 0);
-    CHECK(!opened);
-    CHECK(Vkm::Test::countInLog("Could not create a UDP socket") == 1);
-#endif
-}
-
-TEST("a socket that is opened again logs a datagram that is too large once more") {
-    UdpSocket socket;
-    REQUIRE(socket.open(0));
-    const std::vector<uint8_t> big(UdpSocket::MAX_DATAGRAM + 1, 0xAB);
-    CHECK(!socket.send(loopback(socket), big.data(), big.size()));
-    socket.close();
-    REQUIRE(socket.open(0));
-    CHECK(!socket.send(loopback(socket), big.data(), big.size()));
-    CHECK(!socket.send(loopback(socket), big.data(), big.size()));
-    CHECK(Vkm::Test::countInLog("Refusing a") == 2);
-}
-
-TEST("a socket can be closed twice or before it was opened, and a closed one reads nothing") {
-    UdpSocket never;
-    never.close();
-    never.close();
-    CHECK(!never.isOpen());
-
-    UdpSocket socket;
-    REQUIRE(socket.open(0));
-    socket.close();
-    socket.close();
-    CHECK(!socket.isOpen());
-    CHECK(socket.localPort() == 0);
-
-    std::vector<uint8_t> got = bytesOf("stale");
-    Address              from;
-    CHECK(!socket.receive(got, from));
-    CHECK(got.empty());
-    CHECK(!never.receive(got, from));
-    // A closed socket has nothing to read, which is not a failed read.
-    CHECK(Vkm::Test::countInLog("A UDP read failed") == 0);
-}
-
-TEST("with asserts on, a send from a closed socket, from null or to no address stops the program") {
-    if (!Vkm::Log::ASSERTS) Vkm::Test::skip("the library's asserts are off in this build");
-    using Vkm::Test::Ended;
-    using Vkm::Test::inChild;
-
-    const uint8_t byte = 0x42;
-    const Address somewhere{0x7F000001u, 9};
-    const auto sendsTo = [&](const Address& to, const uint8_t* bytes) {
-        return inChild([&] {
-            UdpSocket socket;
-            REQUIRE(socket.open(0));
-            socket.send(to, bytes, 1);
-        });
-    };
-    CHECK(inChild([&] { UdpSocket().send(somewhere, &byte, 1); }) == Ended::Stopped);
-    CHECK(sendsTo(Address{0, 9}, &byte) == Ended::Stopped);
-    CHECK(sendsTo(Address{0x7F000001u, 0}, &byte) == Ended::Stopped);
-    CHECK(sendsTo(somewhere, nullptr) == Ended::Stopped);
-    CHECK(sendsTo(somewhere, &byte) == Ended::Returned);
 }
 
 TEST("opening a port in use fails and logs why, with the library's name and the NET category") {

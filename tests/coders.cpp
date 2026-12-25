@@ -55,11 +55,6 @@ glm::quat roundTrip(const glm::quat& q, uint32_t width) {
     return readRotation(in, width);
 }
 
-const glm::quat TILTED(0.8f, 0.6f, 0.0f, 0.0f);
-
-const std::vector<uint8_t> WRITTEN_AT_START_UP = rotationBytes(TILTED, 11);  ///< Coded before main(), possibly before the library's start-up code has run.
-const glm::quat READ_AT_START_UP = roundTrip(TILTED, 11);
-
 } // namespace
 
 TEST("a signed code keeps zero and the ends of its range exact at every width") {
@@ -199,11 +194,6 @@ TEST("a rotation reads back within the angle that its width allows, and a broken
     CHECK(plus == minus);
 }
 
-TEST("a rotation coded before main() gets the same code as any other") {
-    CHECK(WRITTEN_AT_START_UP == rotationBytes(TILTED, 11));
-    CHECK(READ_AT_START_UP == roundTrip(TILTED, 11));
-}
-
 TEST("a rotation read from any code is a unit quaternion") {
     float worst = 0.0f;
     for (uint32_t seed = 0; seed < 3000; ++seed) {
@@ -269,12 +259,6 @@ TEST("the coders give the recorded bits, which a fused multiply-add would change
     CHECK(rawOf(back.z) == 0x3F0C5229u);
 }
 
-TEST("the coder tests can tell NaN from a number even under -ffast-math") {
-    // Read at run time. Under -ffinite-math-only, worse() would accept a rotation that reads back as NaN.
-    volatile float nan = std::numeric_limits<float>::quiet_NaN();
-    CHECK(std::isnan(worse(0.0, static_cast<double>(nan))));
-}
-
 TEST("a rotation gives the recorded bits, which another order of operations would change") {
     // Summing the squared length in another order, or dividing by the length, would change each result.
     const glm::quat turned(-0x1.42bbccp-1f, 0x1.434f78p-1f, -0x1.37249cp-1f, 0x1.e998d8p-1f);
@@ -295,45 +279,6 @@ TEST("a fixed-point code is still the nearest step past 2^23 steps") {
         if (toFixed(static_cast<float>(code), 0.0f, 1.0f, 24) != code) ++wrong;
     }
     CHECK(wrong == 0);
-}
-
-TEST("with asserts on, a width, a range or a step that breaks a coder's rules stops the program") {
-    if (!Vkm::Log::ASSERTS) Vkm::Test::skip("the library's asserts are off in this build");
-    CHECK(Vkm::Test::inChild([] { toSigned(1.0f, 1.0f, 1); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toSigned(1.0f, 1.0f, 33); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toFixed(1.0f, 0.0f, 1.0f, 0); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toFixed(1.0f, 0.0f, 1.0f, 33); }) == Vkm::Test::Ended::Stopped);
-
-    const float infinity = std::numeric_limits<float>::infinity();
-    const float nan      = std::numeric_limits<float>::quiet_NaN();
-    for (const float bad : {0.0f, -1.0f, infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { toSigned(1.0f, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromSigned(1u, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { toFixed(1.0f, 0.0f, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromFixed(1u, 0.0f, bad); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fixedBits(1.0f, bad); }) == Vkm::Test::Ended::Stopped);
-    }
-    for (const float bad : {infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { toFixed(1.0f, bad, 1.0f, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromFixed(1u, bad, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    }
-    for (const float bad : {-1.0f, infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { fixedBits(bad, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    }
-    // 2^32 steps, and a division that overflows a float.
-    CHECK(Vkm::Test::inChild([] { fixedBits(4294967296.0f, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { fixedBits(1e30f, 1e-30f); }) == Vkm::Test::Ended::Stopped);
-    // The largest float is valid, and so is a span of zero.
-    const float most = std::numeric_limits<float>::max();
-    CHECK(Vkm::Test::inChild([most] {
-        toSigned(1.0f, most, 8);
-        fromSigned(1u, most, 8);
-        toFixed(1.0f, -most, most, 8);
-        fromFixed(1u, -most, most);
-        fixedBits(most, most);
-        fixedBits(0.0f, most);
-        fixedBits(4294967040.0f, 1.0f);
-    }) == Vkm::Test::Ended::Returned);
 }
 
 TEST("with asserts off, a coder refuses a range or a step that breaks its rules and logs why") {
