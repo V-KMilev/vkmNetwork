@@ -13,7 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(vkmTest
     GIT_REPOSITORY https://github.com/V-KMilev/vkmTest.git
-    GIT_TAG        3b4617c102f5a78807de01160bae1588d209926f # v1.0.0
+    GIT_TAG        ad2898c8d4b6a7ad89dc439b289ff1b17edf0ad0 # v1.0.0
 )
 FetchContent_Declare(glm
     GIT_REPOSITORY https://github.com/g-truc/glm.git
@@ -22,7 +22,7 @@ FetchContent_Declare(glm
 )
 FetchContent_Declare(vkmLog
     GIT_REPOSITORY https://github.com/V-KMilev/vkmLog.git
-    GIT_TAG        816fd024aef2a565039ae4a803374703562d1fac # v1.0.0
+    GIT_TAG        498c33212e4efc1ed52b638fc8c8fa4fc5205411 # v1.0.0
 )
 # glm's library holds only instantiations that nothing calls.
 set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
