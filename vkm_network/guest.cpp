@@ -95,8 +95,15 @@ struct Guest::State {
     }
 
     bool refused(const Prefix& prefix, Event& event) {
-        if (welcomed || prefix.token != channel->token()) return false;
+        if (prefix.token != channel->token()) return false;
         if (datagram.size() < REFUSE_BYTES || datagram.size() > REFUSE_BYTES + MAX_PAYLOAD) return false;
+        if (welcomed) {
+            if (datagram[PREFIX_BYTES] != static_cast<uint8_t>(Refusal::Gone)) return false;
+            event.kind   = Event::Kind::Leave;
+            event.ending = Ending::Gone;
+            close();
+            return true;
+        }
         const bool byHost = datagram[PREFIX_BYTES] == static_cast<uint8_t>(Refusal::Host);
         event.kind    = Event::Kind::Refused;
         event.refusal = byHost ? Refusal::Host : Refusal::Protocol;

@@ -847,6 +847,39 @@ TEST("silence past the time-out ends a connection at either end, and keep-alives
     }
 }
 
+TEST("a guest that its host does not have any more hears so with its next packet, and leaves") {
+    Ends ends;
+    ends.connect();
+    WAIT_FOR(ends.frame() && ends.joined());
+    // The guest stands still, as on a sleeping computer, until the host gives up on it.
+    const float step = 0.2f;
+    for (int i = updatesPast(TIMEOUT_SECONDS, step); i > 0; --i) ends.pollHost(step);
+    REQUIRE(ends.count(Host::Event::Kind::Leave) == 1u);
+    CHECK(ends.count(Guest::Event::Kind::Leave) == 0u);
+
+    WAIT_FOR(ends.frame(KEEPALIVE_SECONDS) && ends.count(Guest::Event::Kind::Leave) > 0);
+    CHECK(ends.atGuest.back().ending == Ending::Gone);
+    CHECK(!ends.guest.isOpen());
+
+    // The host answers a stranger's Data with less than it got, and nothing else of theirs.
+    UdpSocket raw;
+    REQUIRE(raw.open(0));
+    const Address host = loopback(ends.host.localPort());
+    const uint64_t token = 42;
+    // It acknowledges nothing and carries no messages, so all of its header is 0.
+    const Bytes header(11, 0);
+    const Bytes data = datagram(DATA, token, header);
+    const Bytes cut(data.begin(), data.end() - 2);
+    for (const Bytes& other : {cut, datagram(GOODBYE, token, header), datagram(DATA, token, header, 2)}) {
+        REQUIRE(raw.send(host, other.data(), other.size()));
+        CHECK(ends.answer(raw).empty());
+    }
+    REQUIRE(raw.send(host, data.data(), data.size()));
+    const Bytes answer = ends.answer(raw);
+    CHECK(answer == datagram(REFUSE, token, {3}));
+    CHECK(answer.size() < data.size());
+}
+
 TEST("a frame however long counts as one missed keep-alive") {
     {
         // Both ends stop together, as two in one program do, three times.

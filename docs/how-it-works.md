@@ -27,6 +27,8 @@ A conversation ends with a Goodbye, from `Guest::leave`, `Host::drop` or `Host::
 
 It also ends with silence, when no packet of the peer has been taken for longer than its time-out. That is `TIMEOUT_SECONDS`, or what `Host::setTimeout` allows a peer that is known to be busy. An end that has sent nothing for `KEEPALIVE_SECONDS` sends an empty payload, so silence means that a peer is gone and not only quiet.
 
+**A guest that the host has given up on hears so with its next packet.** A program that stood still for a while, as on a sleeping computer, does not know that it was given up on. A host that gets a Data from an address where it has no peer answers with a Refuse, and the guest's conversation then ends with `Ending::Gone`. It is the same when the host was opened anew, or when its Goodbye was lost. The host keeps nothing for that address. The answer is shorter than any Data, so nobody can make a host flood somebody else.
+
 ### The backlog
 
 `Host::open` and `Guest::connect` take one number, the backlog: how many datagrams may wait between two `update`s. The socket asks the system for room for that many full datagrams, and each `update` lets `poll` read that many. So a sender does not decide what a frame costs. Every datagram counts, also one that is dropped.
@@ -39,14 +41,14 @@ A silent peer is given up on only once the socket is read empty, because until t
 
 Every datagram starts with the same twelve bytes, little-endian: the tag `vn`, the version of the wire, the kind and a token. One that does not start with the tag does not come from an endpoint and is dropped unread.
 
-| Kind      | After the twelve bytes                                                                                         | The token is                          | Read by       |
-|-----------|----------------------------------------------------------------------------------------------------------------|---------------------------------------|---------------|
-| Hello     | the protocol (`u32`), then the guest's bytes, at most `MAX_PAYLOAD`                                            | the guest's, or that of the Challenge | every version |
-| Challenge | the token of the Hello it answers (`u64`)                                                                      | the one for the guest's next Hello    | every version |
-| Refuse    | the refusal (`u8`: 1 for another protocol, 2 for the host's own), then the host's bytes, at most `MAX_PAYLOAD` | the Hello's                           | every version |
-| Welcome   | the connection's header (8 bytes), the newest message taken (`u16`), the messages, then the host's bytes       | the conversation's                    | this version  |
-| Data      | the same, with the payload in place of the host's bytes; it is empty in a keep-alive                           | the conversation's                    | this version  |
-| Goodbye   | the same, with no messages and no payload                                                                      | the conversation's                    | this version  |
+| Kind      | After the twelve bytes                                                                                                                              | The token is                          | Read by       |
+|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------|---------------|
+| Hello     | the protocol (`u32`), then the guest's bytes, at most `MAX_PAYLOAD`                                                                                 | the guest's, or that of the Challenge | every version |
+| Challenge | the token of the Hello it answers (`u64`)                                                                                                           | the one for the guest's next Hello    | every version |
+| Refuse    | the refusal (`u8`: 1 for another protocol, 2 for the host's own, 3 for a guest that it does not have), then the host's bytes, at most `MAX_PAYLOAD` | that of the Hello or the Data         | every version |
+| Welcome   | the connection's header (8 bytes), the newest message taken (`u16`), the messages, then the host's bytes                                            | the conversation's                    | this version  |
+| Data      | the same, with the payload in place of the host's bytes; it is empty in a keep-alive                                                                | the conversation's                    | this version  |
+| Goodbye   | the same, with no messages and no payload                                                                                                           | the conversation's                    | this version  |
 
 The messages are bits, padded to a whole byte, and the payload follows them. A payload is framed by at least 23 bytes, so `MAX_PAYLOAD` is 1177. The payload gets its room first, and the messages take what is left. A payload of `MAX_PAYLOAD` leaves no room for any.
 

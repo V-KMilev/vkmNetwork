@@ -158,8 +158,14 @@ struct Host::State {
     }
 
     bool connected(const Address& from, const Prefix& prefix, Event& event) {
+        if (prefix.version != WIRE_VERSION) return false;
         Peer* peer = find(from);
-        if (!peer || prefix.version != WIRE_VERSION) return false;
+        if (!peer) {
+            // The guest still believes that it is in. The answer keeps nothing and is shorter than what it answers, so it cannot be used to flood another address.
+            const bool isData = prefix.kind == static_cast<uint8_t>(Kind::Data) && datagram.size() >= CONNECTED_BYTES;
+            if (isData) refuse(from, prefix.token, Refusal::Gone, nullptr, 0);
+            return false;
+        }
 
         heardFrom = peer->id;
         const size_t payloadAt = peer->channel.take(datagram, prefix, event.acknowledged, heard);

@@ -39,19 +39,21 @@ struct Link {
 };
 
 /**
- * @brief Why a host refused a join.
+ * @brief Why a host refused a join, or a packet of a guest that it does not have.
  *
  * Every version of the wire reads these numbers alike.
  */
 enum class Refusal : uint8_t {
-    Protocol = 1,  ///< The guest speaks another protocol or another version of the wire. A refusal number that this version does not know also reads as this.
+    Protocol = 1,  ///< The guest speaks another protocol or another version of the wire. On a join, a refusal number that this version does not know also reads as this.
     Host     = 2,  ///< The host's application refused, and the refusal's bytes say why.
+    Gone     = 3,  ///< The host has no such guest any more. A guest hears it as Ending::Gone.
 };
 
 /// How a connection ended, told to the end that did not end it.
 enum class Ending : uint8_t {
     Goodbye,
     Silence,  ///< No packet was taken for longer than the time-out.
+    Gone,     ///< Told to a guest alone: the host does not know it any more. The guest was silent for longer than its time-out, or the host was opened anew, or its Goodbye was lost.
 };
 
 } // namespace Vkm::Network
