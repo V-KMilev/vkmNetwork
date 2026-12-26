@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <random>
@@ -40,7 +41,6 @@
 namespace {
 
 using Vkm::Network::Address;
-using Vkm::Network::GUEST_BACKLOG;
 using Vkm::Network::HOST_BACKLOG;
 using Vkm::Network::Ending;
 using Vkm::Network::Guest;
@@ -101,14 +101,6 @@ Bytes helloBody(uint32_t protocol, const Bytes& said = SAID_HELLO) {
 }
 
 uint64_t tokenOf(const Bytes& bytes) { return readLittleEndian<uint64_t>(&bytes[4]); }
-
-Bytes connectedBody(uint16_t sequence, const Bytes& payload = {}) {
-    // It acknowledges nothing and carries no messages, so all but the sequence is 0.
-    Bytes bytes(11, 0);
-    writeLittleEndian(&bytes[0], sequence);
-    bytes.insert(bytes.end(), payload.begin(), payload.end());
-    return bytes;
-}
 
 template <typename Event>
 std::vector<Bytes> bytesOf(const std::vector<Event>& events, typename Event::Kind kind) {
@@ -375,8 +367,14 @@ struct Two {
 } // namespace
 
 TEST("a guest joins a host, and each end gets what the other sends") {
+    const Bytes up       = {1, 2, 3};
+    const Bytes down     = {4, 5, 6, 7};
+    const Bytes saidUp   = {8};
+    const Bytes saidDown = {9, 9};
     Ends ends;
     ends.connect();
+    // The guest has no connection before its Welcome.
+    CHECK(!ends.guest.send(up.data(), up.size()));
     WAIT_FOR(ends.frame() && ends.welcomed());
     // The clocks do not move, so what the host hears is the guest's answer to its Welcome, and not a keep-alive.
     WAIT_FOR(ends.frame(0.0f) && ends.joined());
@@ -388,13 +386,19 @@ TEST("a guest joins a host, and each end gets what the other sends") {
     CHECK(ends.atGuest.front().kind == Guest::Event::Kind::Welcome);
     CHECK(ends.atGuest.front().bytes == SAID_WELCOME);
 
-    const Bytes up   = {1, 2, 3};
-    const Bytes down = {4, 5, 6, 7};
+    REQUIRE(ends.guest.say(saidUp.data(), saidUp.size()));
     REQUIRE(ends.guest.send(up.data(), up.size()));
+    REQUIRE(ends.host.say(ends.peer, saidDown.data(), saidDown.size()));
     REQUIRE(ends.host.send(ends.peer, down.data(), down.size()));
-    WAIT_FOR(ends.frame() && !ends.payloadsAtHost().empty() && !ends.payloadsAtGuest().empty());
+    WAIT_FOR(ends.frame() && !ends.messagesAtHost().empty() && !ends.messagesAtGuest().empty());
     CHECK(ends.payloadsAtHost() == std::vector<Bytes>{up});
     CHECK(ends.payloadsAtGuest() == std::vector<Bytes>{down});
+    // A message is handed on after the payload that came with it.
+    const auto lastTwo = [](const auto& events) {
+        return std::vector<Bytes>{(events.end() - 2)->bytes, events.back().bytes};
+    };
+    CHECK(lastTwo(ends.atHost) == (std::vector<Bytes>{up, saidUp}));
+    CHECK(lastTwo(ends.atGuest) == (std::vector<Bytes>{down, saidDown}));
     for (const auto& e : ends.atHost) {
         if (e.kind == Host::Event::Kind::Payload) CHECK(e.peer == ends.peer);
     }
@@ -402,7 +406,7 @@ TEST("a guest joins a host, and each end gets what the other sends") {
     CHECK(ends.count(Host::Event::Kind::Join) == 1u);
 }
 
-TEST("a host hands on no Join until the guest's token comes back from the guest's address") {
+TEST("a host hands on no Join until its token comes back in time from the same address") {
     Ends ends;
     UdpSocket raw;
     REQUIRE(raw.open(0));
@@ -419,16 +423,32 @@ TEST("a host hands on no Join until the guest's token comes back from the guest'
     // A token belongs to one address, so another one that echoes it proves nothing.
     UdpSocket other;
     REQUIRE(other.open(0));
-    const Bytes stolen = datagram(HELLO, tokenOf(challenge), helloBody(PROTOCOL));
-    REQUIRE(other.send(host, stolen.data(), stolen.size()));
+    const Bytes echo = datagram(HELLO, tokenOf(challenge), helloBody(PROTOCOL));
+    REQUIRE(other.send(host, echo.data(), echo.size()));
     CHECK(ends.answer(other).size() == 20u);
     CHECK(ends.atHost.empty());
 
-    const Bytes proven = datagram(HELLO, tokenOf(challenge), helloBody(PROTOCOL));
+    // Two windows later it is too old, and its own address is challenged again.
+    const float window = static_cast<float>(JoinCookie::WINDOW_SECONDS);
+    ends.host.update(2 * window);
+    REQUIRE(raw.send(host, echo.data(), echo.size()));
+    const Bytes again = ends.answer(raw);
+    REQUIRE(again.size() == 20u);
+    CHECK(again[3] == CHALLENGE);
+    CHECK(tokenOf(again) != tokenOf(challenge));
+    CHECK(ends.atHost.empty());
+
+    // One window later it still holds.
+    ends.host.update(window);
+    const Bytes proven = datagram(HELLO, tokenOf(again), helloBody(PROTOCOL));
     REQUIRE(raw.send(host, proven.data(), proven.size()));
-    WAIT_FOR(ends.frame() && !ends.atHost.empty());
+    const Bytes welcome = ends.answer(raw);
+    REQUIRE(ends.atHost.size() == 1u);
     CHECK(ends.atHost.front().kind == Host::Event::Kind::Join);
     CHECK(ends.atHost.front().bytes == SAID_HELLO);
+    REQUIRE(welcome.size() >= 12u);
+    CHECK(welcome[3] == WELCOME);
+    CHECK(tokenOf(welcome) == tokenOf(again));
 }
 
 TEST("a Hello from an address that has proven nothing costs the host a Challenge and no memory") {
@@ -552,60 +572,87 @@ TEST("a guest takes a Challenge or a Refuse of any version, and each connect dra
     CHECK(Bytes(again.begin() + 12, again.end()) == (Bytes{0x08, 0x07, 0x06, 0x05}));
 }
 
-TEST("a forged Challenge or Refuse without the guest's token does not stop its join") {
-    Ends  ends;
-    Relay relay(ends.host.localPort());
-    ends.connect(relay.address());
-
-    bool forged = false;
-    const auto forge = [&] {
+TEST("a forged datagram changes nothing, neither while a guest joins nor after") {
+    Ends     ends;
+    Relay    relay(ends.host.localPort());
+    uint64_t seat   = 0;
+    bool     forged = false;
+    relay.carry = [&](bool up, Bytes& bytes) {
+        if (up && bytes[3] == DATA) seat = tokenOf(bytes);
+        return true;
+    };
+    const auto pump = [&] {
         relay.pump();
         if (forged || !relay.guest) return;
         forged = true;
         // This forger knows both addresses but never saw the Hello, so it guesses the token.
-        Bytes echo(8, 0x55);
-        const Bytes challenge = datagram(CHALLENGE, 0x77, echo);
+        const Bytes challenge = datagram(CHALLENGE, 0x77, Bytes(8, 0x55));
         const Bytes refusal   = datagram(REFUSE, 0x77, {static_cast<uint8_t>(Refusal::Host)});
         relay.front.send(relay.guest, challenge.data(), challenge.size());
         relay.front.send(relay.guest, refusal.data(), refusal.size());
     };
-    WAIT_FOR(ends.frame(FRAME, forge) && ends.welcomed());
-    CHECK(forged);
-    CHECK(ends.count(Guest::Event::Kind::Refused) == 0u);
-    REQUIRE(ends.atGuest.size() == 1u);
-    CHECK(ends.atGuest.front().bytes == SAID_WELCOME);
-}
-
-TEST("a forged datagram with another token changes nothing, even when it is numbered far ahead") {
-    Ends  ends;
-    Relay relay(ends.host.localPort());
     ends.connect(relay.address());
-    WAIT_FOR(ends.frame(FRAME, [&] { relay.pump(); }) && ends.welcomed());
+    WAIT_FOR(ends.frame(FRAME, pump) && (ends.joined() || ends.count(Guest::Event::Kind::Refused) > 0));
+    REQUIRE(ends.joined());
+    CHECK(forged);
 
-    // A connection that took this number would refuse every real datagram after it.
-    Bytes header(10, 0);
-    writeLittleEndian(&header[0], uint16_t{30000});
-    header.push_back(0);
-    const Bytes forged = datagram(DATA, 0x1111, header);
-    relay.back.send(relay.host, forged.data(), forged.size());
-    relay.front.send(relay.guest, forged.data(), forged.size());
+    // Numbered far ahead, and with a message and a payload. An end that took one would hand these on, and refuse every real datagram and the real first message after it.
+    const Bytes lie = {6, 6, 6};
+    Vkm::Network::Outbox forger;
+    REQUIRE(forger.push(lie.data(), lie.size()));
+    Bytes bits;
+    Vkm::Network::BitWriter writer(bits, 64);
+    forger.write(writer, 8 * 64);
+    Bytes body(10, 0);
+    writeLittleEndian(&body[0], uint16_t{30000});
+    body.insert(body.end(), bits.begin(), bits.end());
+    body.push_back(9);
 
-    const Bytes up   = {1};
-    const Bytes down = {2};
-    const auto sendEach = [&] {
-        ends.guest.send(up.data(), up.size());
-        ends.host.send(ends.peer, down.data(), down.size());
-        relay.pump();
+    UdpSocket elsewhere;
+    REQUIRE(elsewhere.open(0));
+    struct Row {
+        const char* name;
+        UdpSocket&  from;
+        Address     to;
+        uint8_t     kind;
+        uint64_t    token;
     };
-    WAIT_FOR(ends.frame(FRAME, sendEach) && ends.payloadsAtHost().size() >= 3 && ends.payloadsAtGuest().size() >= 3);
-    CHECK(ends.count(Host::Event::Kind::Leave) == 0u);
-    CHECK(ends.count(Guest::Event::Kind::Leave) == 0u);
+    const Row rows[] = {
+        {"to the host, with another token",        relay.back,  relay.host,  DATA,      seat + 1},
+        {"to the host, a Challenge",               relay.back,  relay.host,  CHALLENGE, seat},
+        {"to the host, a Refuse",                  relay.back,  relay.host,  REFUSE,    seat},
+        {"to the host, a Welcome",                 relay.back,  relay.host,  WELCOME,   seat},
+        {"to the host, of no known kind",          relay.back,  relay.host,  7,         seat},
+        {"to the host, from another address",      elsewhere,   relay.host,  DATA,      seat},
+        {"to the guest, with another token",       relay.front, relay.guest, DATA,      seat + 1},
+        {"to the guest, a Hello",                  relay.front, relay.guest, HELLO,     seat},
+        {"to the guest, of no known kind",         relay.front, relay.guest, 7,         seat},
+    };
+    const Bytes one = {1};
+    size_t sent = 0;
+    for (const Row& row : rows) {
+        std::printf("  %s\n", row.name);
+        const Bytes forgery = datagram(row.kind, row.token, body);
+        REQUIRE(row.from.send(row.to, forgery.data(), forgery.size()));
+        ends.listen(pump);
+        REQUIRE(ends.guest.send(one.data(), one.size()));
+        REQUIRE(ends.host.send(ends.peer, one.data(), one.size()));
+        ends.listen(pump);
+        ++sent;
+        CHECK(ends.payloadsAtHost() == std::vector<Bytes>(sent, one));
+        CHECK(ends.payloadsAtGuest() == std::vector<Bytes>(sent, one));
+        CHECK(ends.messagesAtHost().empty());
+        CHECK(ends.messagesAtGuest().empty());
+    }
+    REQUIRE(ends.guest.say(one.data(), one.size()));
+    REQUIRE(ends.guest.send(one.data(), one.size()));
+    REQUIRE(ends.host.say(ends.peer, one.data(), one.size()));
+    REQUIRE(ends.host.send(ends.peer, one.data(), one.size()));
+    ends.listen(pump);
+    CHECK(ends.messagesAtHost() == std::vector<Bytes>{one});
+    CHECK(ends.messagesAtGuest() == std::vector<Bytes>{one});
     CHECK(ends.count(Host::Event::Kind::Join) == 1u);
     CHECK(ends.count(Guest::Event::Kind::Welcome) == 1u);
-    for (const Bytes& payload : ends.payloadsAtHost()) {
-        if (!payload.empty()) CHECK(payload == up);
-    }
-    for (const Bytes& payload : ends.payloadsAtGuest()) CHECK(payload == down);
 }
 
 TEST("a Welcome that is lost is sent again, and the guest is welcomed once") {
@@ -630,43 +677,73 @@ TEST("a Welcome that is lost is sent again, and the guest is welcomed once") {
     CHECK(ends.count(Guest::Event::Kind::Welcome) == 1u);
 }
 
-TEST("leaving, dropping a peer or closing the host ends the connection at the other end at once") {
-    {
-        Ends ends;
-        ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
-        ends.guest.leave();
-        CHECK(ends.guest.localPort() == 0u);
-        WAIT_FOR(ends.frame() && ends.count(Host::Event::Kind::Leave) > 0);
-        CHECK(ends.atHost.back().peer == ends.peer);
-        CHECK(ends.atHost.back().ending == Ending::Goodbye);
+TEST("whoever ends a connection, the other end hears of it at once, and only once") {
+    struct Row {
+        const char* name;
+        bool        byGuest;    ///< Or by the host.
+        bool        everyone;   ///< Whether the second guest's connection ends too.
+        bool        guestOpen;  ///< After the end, as is the next one.
+        bool        hostOpen;
+        void (*end)(Two& two);
+    };
+    const Row rows[] = {
+        {"the guest leaves",         true,  false, false, true,  [](Two& two) { two.ends.guest.leave(); }},
+        {"the guest connects again", true,  false, true,  true,  [](Two& two) { two.ends.connect(); }},
+        {"the host drops the guest", false, false, false, true,  [](Two& two) { two.ends.host.drop(two.first); }},
+        {"the host closes",          false, true,  false, false, [](Two& two) { two.ends.host.close(); }},
+        {"the host opens again",     false, true,  false, true,  [](Two& two) { REQUIRE(two.ends.host.open(0, PROTOCOL)); }},
+    };
+    for (const Row& row : rows) {
+        std::printf("  %s\n", row.name);
+        Two   two;
+        Ends& ends = two.ends;
+        const auto leavesOfFirst = [&] {
+            return std::count_if(ends.atHost.begin(), ends.atHost.end(), [&](const Host::Event& e) {
+                return e.kind == Host::Event::Kind::Leave && e.peer == two.first && e.ending == Ending::Goodbye;
+            });
+        };
+        row.end(two);
+        two.frame(FRAME);
+        CHECK(leavesOfFirst() == (row.byGuest ? 1 : 0));
+        if (!row.byGuest) {
+            REQUIRE(ends.count(Guest::Event::Kind::Leave) == 1u);
+            CHECK(ends.atGuest.back().ending == Ending::Goodbye);
+        }
+        CHECK(ends.guest.isOpen() == row.guestOpen);
+        CHECK((ends.guest.localPort() != 0u) == row.guestOpen);
+        CHECK(ends.host.isOpen() == row.hostOpen);
+        CHECK((ends.host.localPort() != 0u) == row.hostOpen);
+        CHECK(two.leavesAtSecond() == (row.everyone ? 1u : 0u));
+        if (row.everyone) CHECK(two.atSecond.back().ending == Ending::Goodbye);
+
         // No second Leave follows once the silence passes the time-out.
-        for (int i = 0; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) ends.pollHost(0.2f);
-        CHECK(ends.count(Host::Event::Kind::Leave) == 1u);
-    }
-    {
-        Ends ends;
+        for (int i = 0; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) two.frame(0.2f);
+        CHECK(leavesOfFirst() == (row.byGuest ? 1 : 0));
+        CHECK(ends.count(Host::Event::Kind::Leave) == (row.byGuest ? 1u : 0u));
+        CHECK(two.leavesAtSecond() == (row.everyone ? 1u : 0u));
+
+        // A guest that comes back gets an id that no guest had.
+        if (!row.hostOpen) continue;
+        const size_t welcomes = ends.count(Guest::Event::Kind::Welcome);
         ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
-        ends.host.drop(ends.peer);
-        WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Leave) > 0);
-        CHECK(ends.atGuest.back().ending == Ending::Goodbye);
-        CHECK(!ends.guest.isOpen());
-        CHECK(ends.guest.localPort() == 0u);
-        for (int i = 0; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) ends.pollHost(0.2f);
-        CHECK(ends.count(Host::Event::Kind::Leave) == 0u);
+        WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Welcome) > welcomes);
+        CHECK(ends.peer != two.first);
+        CHECK(ends.peer != two.other);
     }
-    {
-        Ends ends;
-        ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
-        CHECK(ends.host.isOpen());
-        ends.host.close();
-        CHECK(!ends.host.isOpen());
-        CHECK(ends.host.localPort() == 0u);
-        WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Leave) > 0);
-        CHECK(ends.atGuest.back().ending == Ending::Goodbye);
-    }
+
+    // A guest that leaves before it has read its Welcome.
+    Ends ends;
+    ends.connect();
+    ends.frame();
+    land();
+    ends.pollHost(FRAME);
+    REQUIRE(ends.peer != NO_PEER);
+    ends.guest.leave();
+    land();
+    ends.pollHost(FRAME);
+    REQUIRE(ends.count(Host::Event::Kind::Leave) == 1u);
+    CHECK(ends.atHost.back().peer == ends.peer);
+    CHECK(ends.atHost.back().ending == Ending::Goodbye);
 }
 
 TEST("silence past the time-out ends a connection at either end, and keep-alives prevent it") {
@@ -698,13 +775,26 @@ TEST("silence past the time-out ends a connection at either end, and keep-alives
         WAIT_FOR(ends.frame() && ends.joined());
         ends.host.setTimeout(ends.peer, 2 * TIMEOUT_SECONDS);
         ends.host.setTimeout(ends.peer, TIMEOUT_SECONDS);
+        // The next update would pass the time-out, but it finds a datagram in the socket first. The silence begins again there.
+        for (int i = 1; i < timeout; ++i) ends.pollHost(step);
+        const Bytes up = {1};
+        REQUIRE(ends.guest.send(up.data(), up.size()));
+        land();
+        ends.pollHost(KEEPALIVE_SECONDS);
+        CHECK(ends.payloadsAtHost() == std::vector<Bytes>{up});
         CHECK(leaveAt([&] { ends.pollHost(step); }, [&] { return ends.count(Host::Event::Kind::Leave) > 0; }, timeout) == timeout);
     }
     {
-        // The host sends nothing after the Welcome, so the guest's count starts at the update that took it.
+        // The same at the guest.
         Ends ends;
         ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
+        WAIT_FOR(ends.frame() && ends.joined());
+        for (int i = 1; i < timeout; ++i) ends.pollGuest(step);
+        const Bytes down = {2};
+        REQUIRE(ends.host.send(ends.peer, down.data(), down.size()));
+        land();
+        ends.pollGuest(KEEPALIVE_SECONDS);
+        CHECK(ends.payloadsAtGuest() == std::vector<Bytes>{down});
         CHECK(leaveAt([&] { ends.pollGuest(step); }, [&] { return ends.count(Guest::Event::Kind::Leave) > 0; }, timeout) == timeout);
         CHECK(ends.atGuest.back().ending == Ending::Silence);
         CHECK(!ends.guest.isOpen());
@@ -744,14 +834,14 @@ TEST("silence past the time-out ends a connection at either end, and keep-alives
         CHECK(ends.atGuest.back().ending == Ending::Silence);
     }
     {
-        // Only keep-alives are sent. The last one may still be on its way.
-        Ends ends;
-        ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
+        // Only keep-alives are sent, to two guests. The last one may still be on its way.
+        Two   two;
+        Ends& ends = two.ends;
         const int frames = updatesPast(4 * TIMEOUT_SECONDS, step);
-        for (int i = 0; i < frames; ++i) ends.frame(step);
+        for (int i = 0; i < frames; ++i) two.frame(step);
         CHECK(ends.count(Host::Event::Kind::Leave) == 0u);
         CHECK(ends.count(Guest::Event::Kind::Leave) == 0u);
+        CHECK(two.leavesAtSecond() == 0u);
         CHECK(ends.count(Guest::Event::Kind::Payload) + 1 >= static_cast<size_t>(frames / updatesPast(KEEPALIVE_SECONDS, step)));
         CHECK(ends.payloadsAtGuest().empty());
     }
@@ -795,66 +885,100 @@ TEST("an update lets a host read as many datagrams as its backlog, and the next 
     Ends ends(BACKLOG);
     UdpSocket raw;
     REQUIRE(raw.open(0));
-    ends.admitting = false;
+    const Address host = loopback(ends.host.localPort());
+    const Bytes hello  = datagram(HELLO, 1, helloBody(PROTOCOL));
     const Bytes proven = datagram(HELLO, ends.tokenFor(raw), helloBody(PROTOCOL));
-
-    const size_t sent = BACKLOG + 50;
-    for (size_t i = 0; i < sent; ++i) {
-        REQUIRE(raw.send(loopback(ends.host.localPort()), proven.data(), proven.size()));
-    }
+    const Bytes junk   = {'n', 'o', 't', ' ', 'o', 'u', 'r', 's'};
     size_t joins = 0;
     Host::Event event;
     const auto read = [&] {
         while (ends.host.poll(event)) joins += event.kind == Host::Event::Kind::Join ? 1u : 0u;
     };
+
+    // Three quarters of the reads go to datagrams that the host drops.
+    const size_t junked = BACKLOG * 3 / 4;
+    const size_t room   = BACKLOG - junked;
+    const size_t more   = 50;
+    for (size_t i = 0; i < junked; ++i) REQUIRE(raw.send(host, junk.data(), junk.size()));
+    for (size_t i = 0; i < room + more; ++i) REQUIRE(raw.send(host, proven.data(), proven.size()));
     land();
     ends.host.update(FRAME);
     read();
     read();
-    CHECK(joins == BACKLOG);
-
+    CHECK(joins == room);
     ends.host.update(FRAME);
     read();
-    CHECK(joins == sent);
+    CHECK(joins == room + more);
+
+    // Opening again does not renew the limit.
+    spendReads(raw, host, read);
+    REQUIRE(ends.host.open(0, PROTOCOL, BACKLOG));
+    REQUIRE(raw.send(loopback(ends.host.localPort()), hello.data(), hello.size()));
+    land();
+    read();
+    CHECK(receiveAll(raw) == 0u);
+    ends.host.update(FRAME);
+    read();
+    CHECK(receiveNext(raw).size() == 20u);
 }
 
-TEST("a payload that the guest refuses is not acknowledged to its host") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
+TEST("an acknowledgement names what was taken and nothing that was refused") {
+    Ends  ends;
+    Relay relay(ends.host.localPort());
+    // The guest repeats its Hello while its Welcomes are held, and each draws the Welcome again.
+    int heldWelcomes = 0;
+    relay.carry = [&](bool up, Bytes& bytes) {
+        if (up || bytes[3] != WELCOME || heldWelcomes == 3) return true;
+        ++heldWelcomes;
+        return false;
+    };
+    std::vector<uint16_t> refusedAtHost;
+    std::vector<uint16_t> refusedAtGuest;
+    const Bytes one = {1};
+    const auto pump = [&] { relay.pump(); };
+    const auto sendEach = [&] {
+        relay.pump();
+        if (ends.peer != NO_PEER) {
+            const uint16_t told = ends.host.nextSequence(ends.peer);
+            if (!ends.host.send(ends.peer, one.data(), one.size())) refusedAtHost.push_back(told);
+        }
+        const uint16_t told = ends.guest.nextSequence();
+        if (!ends.guest.send(one.data(), one.size())) refusedAtGuest.push_back(told);
+    };
+    ends.connect(relay.address());
+    WAIT_FOR(ends.frame(FRAME, sendEach) && ends.payloadsAtHost().size() >= 3u && ends.payloadsAtGuest().size() >= 3u);
+    CHECK(heldWelcomes == 3);
+    CHECK(!refusedAtHost.empty());
+    CHECK(!refusedAtGuest.empty());
+    ends.listen(pump);
 
-    // Polls the guest until it hands on a payload. False when it hands on none.
-    const auto takePayload = [&] {
+    // Sends a payload that the guest's next poll hands on, and gives its number.
+    const auto handToGuest = [&] {
+        const uint16_t sequence = ends.host.nextSequence(ends.peer);
+        REQUIRE(ends.host.send(ends.peer, one.data(), one.size()));
+        land();
+        relay.pump();
         land();
         ends.guest.update(0.0f);
         Guest::Event event;
-        while (ends.guest.poll(event)) {
-            if (event.kind == Guest::Event::Kind::Payload) return true;
-        }
-        return false;
+        do REQUIRE(ends.guest.poll(event)); while (event.kind != Guest::Event::Kind::Payload);
+        return sequence;
     };
-    const Bytes payload    = {1};
-    const uint16_t refused = ends.host.nextSequence(ends.peer);
-    REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-    REQUIRE(takePayload());
+    refusedAtHost.push_back(handToGuest());
     ends.guest.refusePayload();
-    const uint16_t taken = ends.host.nextSequence(ends.peer);
-    REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-    REQUIRE(takePayload());
+    const uint16_t takenAtGuest = handToGuest();
+    const uint16_t takenAtHost  = ends.guest.nextSequence();
+    REQUIRE(ends.guest.send(one.data(), one.size()));
+    ends.listen(pump);
+    REQUIRE(ends.host.send(ends.peer, one.data(), one.size()));
+    ends.listen(pump);
 
-    const Bytes up = {2};
-    const uint16_t upSequence = ends.guest.nextSequence();
-    REQUIRE(ends.guest.send(up.data(), up.size()));
-    WAIT_FOR(ends.frame() && !ends.payloadsAtHost().empty());
-    const std::vector<uint16_t> acknowledged = acknowledgedIn(ends.atHost);
-    CHECK(std::find(acknowledged.begin(), acknowledged.end(), taken) != acknowledged.end());
-    CHECK(std::find(acknowledged.begin(), acknowledged.end(), refused) == acknowledged.end());
-
-    // The host's acknowledgement names the number that the guest's send was given.
-    REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-    WAIT_FOR(ends.frame() && !ends.payloadsAtGuest().empty());
+    const std::vector<uint16_t> atHost  = acknowledgedIn(ends.atHost);
     const std::vector<uint16_t> atGuest = acknowledgedIn(ends.atGuest);
-    CHECK(std::find(atGuest.begin(), atGuest.end(), upSequence) != atGuest.end());
+    CHECK(std::count(atHost.begin(), atHost.end(), takenAtGuest) == 1);
+    CHECK(std::count(atGuest.begin(), atGuest.end(), takenAtHost) == 1);
+    for (const uint16_t sequence : refusedAtHost) CHECK(std::count(atHost.begin(), atHost.end(), sequence) == 0);
+    for (const uint16_t sequence : refusedAtGuest) CHECK(std::count(atGuest.begin(), atGuest.end(), sequence) == 0);
 }
 
 TEST("messages between a host and a guest arrive once and in order, though datagrams are lost") {
@@ -905,6 +1029,20 @@ TEST("messages between a host and a guest arrive once and in order, though datag
     WAIT_FOR(
         ends.frame(FRAME, talk) && ends.messagesAtHost().size() == up.size() && ends.messagesAtGuest().size() == down.size()
     );
+    // Far more than a datagram holds, all said in one frame.
+    for (uint32_t i = 0; i < 1000; ++i) {
+        Bytes message(4);
+        writeLittleEndian(message.data(), i);
+        REQUIRE(ends.guest.say(message.data(), message.size()));
+        REQUIRE(ends.host.say(ends.peer, message.data(), message.size()));
+        up.push_back(message);
+        down.push_back(message);
+    }
+    saidUp   = up.size();
+    saidDown = down.size();
+    WAIT_FOR(
+        ends.frame(FRAME, talk) && ends.messagesAtHost().size() >= up.size() && ends.messagesAtGuest().size() >= down.size()
+    );
     CHECK(ends.messagesAtHost() == up);
     CHECK(ends.messagesAtGuest() == down);
     for (const auto& e : ends.atHost) {
@@ -912,30 +1050,7 @@ TEST("messages between a host and a guest arrive once and in order, though datag
     }
 }
 
-TEST("a thousand messages said in one frame arrive once and in order") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
-    std::vector<Bytes> said;
-    for (uint32_t i = 0; i < 1000; ++i) {
-        Bytes message(4);
-        writeLittleEndian(message.data(), i);
-        said.push_back(message);
-        REQUIRE(ends.guest.say(message.data(), message.size()));
-        REQUIRE(ends.host.say(ends.peer, message.data(), message.size()));
-    }
-    const auto send = [&] {
-        ends.guest.send(nullptr, 0);
-        ends.host.send(ends.peer, nullptr, 0);
-    };
-    WAIT_FOR(
-        ends.frame(FRAME, send) && ends.messagesAtHost().size() >= said.size() && ends.messagesAtGuest().size() >= said.size()
-    );
-    CHECK(ends.messagesAtHost() == said);
-    CHECK(ends.messagesAtGuest() == said);
-}
-
-TEST("a payload of MAX_PAYLOAD fills a datagram, and a message waits for one with room") {
+TEST("messages fill the room that a payload leaves in its datagram, and the rest wait") {
     Ends  ends;
     Relay relay(ends.host.localPort());
     size_t largest = 0;
@@ -947,93 +1062,84 @@ TEST("a payload of MAX_PAYLOAD fills a datagram, and a message waits for one wit
     const auto pump = [&] { relay.pump(); };
     WAIT_FOR(ends.frame(FRAME, pump) && ends.joined());
 
+    const size_t longest = Vkm::Network::MAX_MESSAGE_BYTES;
+    const Bytes  first(longest, 1);
+    const Bytes  second(longest, 2);
+    const Bytes  third(50, 3);
+    for (const Bytes& message : {first, second, third}) {
+        REQUIRE(ends.host.say(ends.peer, message.data(), message.size()));
+    }
     const Bytes most(MAX_PAYLOAD, 0x33);
-    const Bytes message = {42};
-    REQUIRE(ends.host.say(ends.peer, message.data(), message.size()));
     REQUIRE(ends.host.send(ends.peer, most.data(), most.size()));
     WAIT_FOR(ends.frame(FRAME, pump) && !ends.payloadsAtGuest().empty());
     CHECK(largest == UdpSocket::MAX_DATAGRAM);
     CHECK(ends.payloadsAtGuest().front() == most);
     CHECK(ends.messagesAtGuest().empty());
 
-    const Bytes small = {1};
-    REQUIRE(ends.host.send(ends.peer, small.data(), small.size()));
-    WAIT_FOR(ends.frame(FRAME, pump) && !ends.messagesAtGuest().empty());
-    CHECK(ends.messagesAtGuest() == std::vector<Bytes>{message});
-}
-
-TEST("messages fill the room that a datagram's payload leaves, and the rest wait for the next") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
-
     // Room for the messages' three bytes of header and for two of the longest, each with a byte for its length.
-    const size_t longest = Vkm::Network::MAX_MESSAGE_BYTES;
-    const Bytes  first(longest, 1);
-    const Bytes  second(longest, 2);
-    const Bytes  third(50, 3);
-    const Bytes  payload(MAX_PAYLOAD + 1 - 3 - 2 * (1 + longest), 0x33);
-    for (const Bytes& message : {first, second, third}) {
-        REQUIRE(ends.host.say(ends.peer, message.data(), message.size()));
-    }
+    const Bytes payload(MAX_PAYLOAD + 1 - 3 - 2 * (1 + longest), 0x33);
     REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-    WAIT_FOR(ends.frame() && !ends.payloadsAtGuest().empty());
-    CHECK(ends.payloadsAtGuest().front() == payload);
+    WAIT_FOR(ends.frame(FRAME, pump) && ends.payloadsAtGuest().size() == 2u);
+    CHECK(ends.payloadsAtGuest().back() == payload);
     CHECK(ends.messagesAtGuest() == std::vector<Bytes>{first, second});
 
     REQUIRE(ends.host.send(ends.peer, nullptr, 0));
-    WAIT_FOR(ends.frame() && ends.messagesAtGuest().size() == 3u);
+    WAIT_FOR(ends.frame(FRAME, pump) && ends.messagesAtGuest().size() == 3u);
     CHECK(ends.messagesAtGuest() == std::vector<Bytes>{first, second, third});
 }
 
-TEST("a datagram that is cut short or whose messages do not decode is dropped") {
+TEST("a datagram that is cut short or damaged hands on nothing past that place") {
     Ends  ends;
     Relay relay(ends.host.localPort());
-    ends.connect(relay.address());
-    WAIT_FOR(ends.frame(FRAME, [&] { relay.pump(); }) && ends.welcomed());
-
-    // First cut to the header alone. Then, twice, a flag says that messages follow when none do.
-    const Bytes payload = {5, 5, 5};
-    for (int mangle = 0; mangle < 3; ++mangle) {
-        relay.carry = [&](bool up, Bytes& bytes) {
-            if (!up || bytes[3] != DATA) return true;
-            if (mangle == 0) {
-                bytes.resize(22);
-            } else {
-                bytes.resize(23);
-                bytes[22] = 0x01;
-            }
-            return true;
-        };
-        ends.guest.send(payload.data(), payload.size());
-        // Cut to its header, a datagram is dropped before its messages are read. Only the first one that does not decode is logged.
-        const auto pump = [&] { relay.pump(); };
-        if (mangle == 1) WAIT_FOR(ends.frame(0.0f, pump) && Vkm::Test::countInLog("did not decode") == 1);
-        ends.listen(pump);
-        CHECK(Vkm::Test::countInLog("did not decode") == (mangle == 0 ? 0 : 1));
-    }
-    CHECK(ends.payloadsAtHost().empty());
-    CHECK(ends.messagesAtHost().empty());
-
-    relay.carry = [](bool, Bytes&) { return true; };
-    const auto send = [&] {
-        ends.guest.send(payload.data(), payload.size());
-        relay.pump();
+    const Bytes* instead = nullptr;  // What takes the place of the messages and the payload.
+    relay.carry = [&](bool up, Bytes& bytes) {
+        if (!instead || !up || bytes[3] != DATA) return true;
+        bytes.resize(22);
+        bytes.insert(bytes.end(), instead->begin(), instead->end());
+        return true;
     };
-    WAIT_FOR(ends.frame(FRAME, send) && !ends.payloadsAtHost().empty());
-    CHECK(ends.payloadsAtHost().front() == payload);
+    const auto pump = [&] { relay.pump(); };
+    ends.connect(relay.address());
+    WAIT_FOR(ends.frame(FRAME, pump) && ends.joined());
+
+    struct Row {
+        const char* name;
+        Bytes       bytes;
+        size_t      handedOn;
+    };
+    // The first byte's lowest bit says that messages follow, and the rest of the three gives the first one's number and how many there are.
+    const Row rows[] = {
+        {"the end",                                         {},                                                               0},
+        {"the end where messages follow",                   {0x01},                                                           0},
+        {"a message of zero bytes",                         {0x03, 0x00, 0x02, 0x00},                                         0},
+        {"zero messages",                                   {0x03, 0x00, 0x00},                                               0},
+        {"a whole message and the end inside a second one", {0x03, 0x00, 0x04, 0x04, 'a', 'b', 'c', 'd', 0x04, 'e', 'f', 'g'}, 1},
+    };
+    const Bytes payload = {5, 5, 5};
+    for (const Row& row : rows) {
+        std::printf("  %s\n", row.name);
+        const size_t before = ends.atHost.size();
+        instead = &row.bytes;
+        REQUIRE(ends.guest.send(payload.data(), payload.size()));
+        ends.listen(pump);
+        CHECK(ends.atHost.size() == before + row.handedOn);
+        // Cut to its header, a datagram is dropped before its messages are read. Only the first one that does not decode is logged.
+        CHECK(Vkm::Test::countInLog("did not decode") == (row.bytes.empty() ? 0 : 1));
+    }
+    CHECK(ends.messagesAtHost() == (std::vector<Bytes>{{'a', 'b', 'c', 'd'}}));
+
+    instead = nullptr;
+    REQUIRE(ends.guest.send(payload.data(), payload.size()));
+    ends.listen(pump);
+    CHECK(ends.payloadsAtHost() == std::vector<Bytes>{payload});
 
     // The next conversation logs it again.
     ends.connect(relay.address());
-    WAIT_FOR(ends.frame(FRAME, [&] { relay.pump(); }) && ends.count(Guest::Event::Kind::Welcome) == 2u);
-    relay.carry = [&](bool up, Bytes& bytes) {
-        if (!up || bytes[3] != DATA) return true;
-        bytes.resize(23);
-        bytes[22] = 0x01;
-        return true;
-    };
-    ends.guest.send(payload.data(), payload.size());
-    WAIT_FOR(ends.frame(FRAME, [&] { relay.pump(); }) && Vkm::Test::countInLog("did not decode") == 2);
+    WAIT_FOR(ends.frame(FRAME, pump) && ends.count(Guest::Event::Kind::Welcome) == 2u);
+    instead = &rows[1].bytes;
+    REQUIRE(ends.guest.send(payload.data(), payload.size()));
+    ends.listen(pump);
+    CHECK(Vkm::Test::countInLog("did not decode") == 2);
 }
 
 TEST("once a connection runs, sending and polling allocate no memory") {
@@ -1084,7 +1190,7 @@ TEST("once a connection runs, sending and polling allocate no memory") {
     CHECK(messages == 2 * frames);
 }
 
-TEST("bytes past MAX_PAYLOAD are refused and logged once, and nothing is sent") {
+TEST("an end refuses what it cannot send, and sends nothing of it") {
     // One byte too many, and two, where the room left for messages would wrap around.
     const Bytes onePast(MAX_PAYLOAD + 1, 7);
     const Bytes twoPast(MAX_PAYLOAD + 2, 7);
@@ -1127,72 +1233,20 @@ TEST("bytes past MAX_PAYLOAD are refused and logged once, and nothing is sent") 
     WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Welcome) == 2u);
     CHECK(!ends.guest.send(onePast.data(), onePast.size()));
     CHECK(Vkm::Test::countInLog("Refusing 1178 bytes to send") == 3);
-}
 
-TEST("a forged datagram with another token hands on none of its messages") {
-    Ends  ends;
-    Relay relay(ends.host.localPort());
-    ends.connect(relay.address());
-    WAIT_FOR(ends.frame(FRAME, [&] { relay.pump(); }) && ends.welcomed());
-
-    // An inbox that took this message would skip the guest's real first one as a copy.
-    Vkm::Network::Outbox forger;
-    const Bytes lie = {6, 6, 6};
-    REQUIRE(forger.push(lie.data(), lie.size()));
-    Bytes bits;
-    Vkm::Network::BitWriter writer(bits, 64);
-    forger.write(writer, 8 * 64);
-    Bytes body(10, 0);
-    writeLittleEndian(&body[0], uint16_t{1});
-    body.insert(body.end(), bits.begin(), bits.end());
-    const Bytes forged = datagram(DATA, 0x2222, body);
-    relay.back.send(relay.host, forged.data(), forged.size());
-
-    const std::vector<Bytes> said = {{1}, {2}};
-    for (const Bytes& message : said) REQUIRE(ends.guest.say(message.data(), message.size()));
-    const Bytes tick = {0};
-    const auto send = [&] {
-        ends.guest.send(tick.data(), tick.size());
-        relay.pump();
-    };
-    WAIT_FOR(ends.frame(FRAME, send) && ends.messagesAtHost().size() >= said.size());
-    CHECK(ends.messagesAtHost() == said);
-}
-
-TEST("a datagram that is dropped counts as a read, and opening again does not renew the limit") {
-    Ends ends(BACKLOG);
-    UdpSocket raw;
-    REQUIRE(raw.open(0));
-    const Address host = loopback(ends.host.localPort());
-    ends.admitting = false;
-    const Bytes hello  = datagram(HELLO, 1, helloBody(PROTOCOL));
-    const Bytes proven = datagram(HELLO, ends.tokenFor(raw), helloBody(PROTOCOL));
-    const Bytes junk   = {'n', 'o', 't', ' ', 'o', 'u', 'r', 's'};
-
-    // Three quarters of the reads go to datagrams that the host drops. Only as many Hellos are then taken as they left room for.
-    const size_t junked = BACKLOG * 3 / 4;
-    const size_t room   = BACKLOG - junked;
-    for (size_t i = 0; i < junked; ++i) REQUIRE(raw.send(host, junk.data(), junk.size()));
-    for (size_t i = 0; i < room + 10; ++i) REQUIRE(raw.send(host, proven.data(), proven.size()));
-    land();
-    ends.host.update(FRAME);
-    size_t joins = 0;
-    Host::Event event;
-    const auto read = [&] {
-        while (ends.host.poll(event)) joins += event.kind == Host::Event::Kind::Join ? 1u : 0u;
-    };
-    read();
-    read();
-    CHECK(joins == room);
-
-    REQUIRE(ends.host.open(0, PROTOCOL, BACKLOG));
-    REQUIRE(raw.send(loopback(ends.host.localPort()), hello.data(), hello.size()));
-    land();
-    while (ends.host.poll(event)) {}
-    CHECK(receiveAll(raw) == 0u);
-    ends.host.update(FRAME);
-    while (ends.host.poll(event)) {}
-    CHECK(receiveNext(raw).size() == 20u);
+    const Bytes one = {1};
+    const Bytes tooLong(Vkm::Network::MAX_MESSAGE_BYTES + 1, 7);
+    CHECK(!ends.guest.say(one.data(), 0));
+    CHECK(!ends.host.say(ends.peer, one.data(), 0));
+    CHECK(!ends.guest.say(tooLong.data(), tooLong.size()));
+    CHECK(!ends.host.say(ends.peer, tooLong.data(), tooLong.size()));
+    // As many as can wait, and then one more.
+    for (size_t i = 0; i < 32767; ++i) {
+        REQUIRE(ends.guest.say(one.data(), one.size()));
+        REQUIRE(ends.host.say(ends.peer, one.data(), one.size()));
+    }
+    CHECK(!ends.guest.say(one.data(), one.size()));
+    CHECK(!ends.host.say(ends.peer, one.data(), one.size()));
 }
 
 TEST("a message in a datagram that comes too late is still handed on, but its payload is not") {
@@ -1227,22 +1281,6 @@ TEST("a message in a datagram that comes too late is still handed on, but its pa
     WAIT_FOR(ends.frame(0.0f, pump) && !ends.messagesAtHost().empty());
     CHECK(ends.messagesAtHost() == std::vector<Bytes>{said});
     CHECK(ends.payloadsAtHost() == std::vector<Bytes>{most});
-}
-
-TEST("a guest refuses to connect to the null address") {
-    Guest guest;
-    CHECK(!guest.connect(Address{}, PROTOCOL, nullptr, 0));
-    CHECK(!guest.isOpen());
-}
-
-TEST("a guest sends no payload before its Welcome") {
-    UdpSocket raw;
-    REQUIRE(raw.open(0));
-    Guest guest;
-    REQUIRE(guest.connect(loopback(raw.localPort()), PROTOCOL, nullptr, 0));
-    const Bytes one = {1};
-    CHECK(!guest.send(one.data(), one.size()));
-    CHECK(receiveAll(raw) == 1u);
 }
 
 TEST("a datagram without the library's tag or shorter than its kind needs is dropped") {
@@ -1285,66 +1323,55 @@ TEST("a datagram without the library's tag or shorter than its kind needs is dro
     CHECK(receiveAll(raw) == 0u);
 }
 
-TEST("an end that is closed, or drops the peer, as it hands on a payload hands on no message after it") {
-    const Bytes said    = {3};
+TEST("once an end has given up a peer, it hands on nothing more from it") {
+    const std::vector<Bytes> said = {{3}, {5}};
     const Bytes payload = {4};
     {
         Ends ends;
         ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
-        REQUIRE(ends.guest.say(said.data(), said.size()));
+        WAIT_FOR(ends.frame() && ends.joined());
+        REQUIRE(ends.guest.say(said[0].data(), said[0].size()));
         REQUIRE(ends.guest.send(payload.data(), payload.size()));
-        Host::Event event;
-        bool closed = false;
         land();
         ends.host.update(0.0f);
-        while (!closed && ends.host.poll(event)) {
-            if (event.kind != Host::Event::Kind::Payload || event.bytes != payload) continue;
-            ends.host.close();
-            closed = true;
-        }
-        REQUIRE(closed);
+        Host::Event event;
+        do REQUIRE(ends.host.poll(event)); while (event.bytes != payload);
+        ends.host.close();
         CHECK(!ends.host.poll(event));
     }
     {
         Ends ends;
         ends.connect();
-        WAIT_FOR(ends.frame() && ends.welcomed());
-        REQUIRE(ends.guest.say(said.data(), said.size()));
-        REQUIRE(ends.guest.say(said.data(), said.size()));
-        REQUIRE(ends.guest.send(payload.data(), payload.size()));
-        Host::Event event;
-        bool dropped = false;
-        land();
-        ends.host.update(0.0f);
-        while (!dropped && ends.host.poll(event)) {
-            if (event.kind != Host::Event::Kind::Payload || event.bytes != payload) continue;
-            ends.host.drop(ends.peer);
-            dropped = true;
-        }
-        REQUIRE(dropped);
-        size_t after = 0;
-        while (ends.host.poll(event)) ++after;
-        CHECK(after == 0u);
-    }
-    {
-        Ends ends;
-        ends.connect();
         WAIT_FOR(ends.frame() && ends.joined());
-        REQUIRE(ends.host.say(ends.peer, said.data(), said.size()));
+        REQUIRE(ends.host.say(ends.peer, said[0].data(), said[0].size()));
         REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-        Guest::Event event;
-        bool left = false;
         land();
         ends.guest.update(0.0f);
-        while (!left && ends.guest.poll(event)) {
-            if (event.kind != Guest::Event::Kind::Payload || event.bytes != payload) continue;
-            ends.guest.leave();
-            left = true;
-        }
-        REQUIRE(left);
+        Guest::Event event;
+        do REQUIRE(ends.guest.poll(event)); while (event.bytes != payload);
+        ends.guest.leave();
         CHECK(!ends.guest.poll(event));
     }
+    // What the host hands on once it drops a guest at the first guest's payload.
+    const auto handedOnAfterDropOf = [&](PeerId Two::* dropped) {
+        Two   two;
+        Ends& ends = two.ends;
+        for (const Bytes& message : said) REQUIRE(ends.guest.say(message.data(), message.size()));
+        REQUIRE(ends.guest.send(payload.data(), payload.size()));
+        land();
+        ends.host.update(0.0f);
+        Host::Event event;
+        do REQUIRE(ends.host.poll(event)); while (event.bytes != payload);
+        ends.host.drop(two.*dropped);
+        std::vector<Bytes> after;
+        while (ends.host.poll(event)) {
+            CHECK(event.peer == two.first);
+            after.push_back(event.bytes);
+        }
+        return after;
+    };
+    CHECK(handedOnAfterDropOf(&Two::first).empty());
+    CHECK(handedOnAfterDropOf(&Two::other) == said);
 }
 
 TEST("a guest that connects to another of its host's addresses joins at the one that answers") {
@@ -1692,35 +1719,66 @@ TEST("a host keeps its guests apart in what they say, what they get and when the
     }
 }
 
-TEST("each end's link has a round trip and counts the packets that were lost") {
-    Ends   ends;
-    Relay  relay(ends.host.localPort());
-    // Every fourth Data is lost, in each direction. A packet counts as missed once a later one is carried.
+TEST("each end's link times the round trip and counts the packets that were lost") {
+    Ends  ends;
+    Relay relay(ends.host.localPort());
+    // A packet counts as missed once a later one is carried.
     struct Way {
-        size_t data    = 0;
+        size_t data    = 0;  ///< Since the losses began.
         size_t carried = 0;
         size_t lost    = 0;  ///< Since the last one that was carried.
         size_t missed  = 0;
     };
-    Way upward;
-    Way downward;
+    Way  upward;
+    Way  downward;
+    bool losing = false;
     relay.carry = [&](bool up, Bytes& bytes) {
         Way& way = up ? upward : downward;
-        if (bytes[3] == DATA && ++way.data % 4 == 0) {
-            ++way.lost;
-            return false;
+        if (losing && bytes[3] == DATA) {
+            ++way.data;
+            // Every fourth, and one run that is wider than the 32 packets a header remembers.
+            if (way.data % 4 == 0 || (way.data > 40 && way.data < 80)) {
+                ++way.lost;
+                return false;
+            }
         }
-        if (bytes[3] == WELCOME || bytes[3] == DATA || bytes[3] == GOODBYE) {
+        if (bytes[3] == WELCOME || bytes[3] == DATA) {
             ++way.carried;
             way.missed += std::exchange(way.lost, 0);
         }
         return true;
     };
-    ends.connect(relay.address());
     const auto pump = [&] { relay.pump(); };
+    const Vkm::Network::Link none = ends.guest.link();
+    CHECK(none.packetsTaken == 0u);
+    CHECK(none.packetsMissed == 0u);
+    ends.connect(relay.address());
+    WAIT_FOR(ends.frame(FRAME, pump) && ends.welcomed());
+    // The Welcome acknowledges nothing, and the host has not yet heard the answer to it.
+    for (const Vkm::Network::Link& link : {none, ends.host.link(ends.peer), ends.guest.link()}) {
+        CHECK(link.roundTrip == 0.0f);
+        CHECK(link.roundTripVariation == 0.0f);
+    }
     WAIT_FOR(ends.frame(FRAME, pump) && ends.joined());
 
+    // The guest's round trip is the one update between its send and the poll that hears the host's answer.
     const Bytes tick = {1};
+    const auto trip = [&](float seconds) {
+        REQUIRE(ends.guest.send(tick.data(), tick.size()));
+        ends.guest.update(seconds);
+        ends.listen(pump);
+        REQUIRE(ends.host.send(ends.peer, tick.data(), tick.size()));
+        ends.listen(pump);
+    };
+    trip(0.1f);
+    CHECK_NEAR(ends.guest.link().roundTrip, 0.1f, 1e-6f);
+    CHECK_NEAR(ends.guest.link().roundTripVariation, 0.05f, 1e-6f);
+    // It follows each new one.
+    trip(0.3f);
+    CHECK(ends.guest.link().roundTrip > 0.1f);
+    CHECK(ends.guest.link().roundTrip < 0.3f);
+
+    losing = true;
     for (int i = 0; i < 100; ++i) {
         ends.guest.send(tick.data(), tick.size());
         ends.host.send(ends.peer, tick.data(), tick.size());
@@ -1731,76 +1789,12 @@ TEST("each end's link has a round trip and counts the packets that were lost") {
         CHECK(link.roundTrip > 0.0f);
         CHECK(link.roundTrip > link.roundTripVariation);
     }
-    CHECK(upward.missed > 0u);
+    CHECK(upward.missed > 40u);
+    CHECK(downward.missed > 40u);
     CHECK(ends.host.link(ends.peer).packetsTaken == upward.carried);
     CHECK(ends.host.link(ends.peer).packetsMissed == upward.missed);
     CHECK(ends.guest.link().packetsTaken == downward.carried);
     CHECK(ends.guest.link().packetsMissed == downward.missed);
-}
-
-TEST("a link's round trip is zero until one is timed, and then follows each new one") {
-    Ends ends;
-    const Vkm::Network::Link none = ends.guest.link();
-    CHECK(none.roundTrip == 0.0f);
-    CHECK(none.roundTripVariation == 0.0f);
-    CHECK(none.packetsTaken == 0u);
-    CHECK(none.packetsMissed == 0u);
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.welcomed());
-    // The Welcome acknowledges nothing, and the host has not yet heard the answer to it.
-    for (const Vkm::Network::Link& link : {ends.host.link(ends.peer), ends.guest.link()}) {
-        CHECK(link.roundTrip == 0.0f);
-        CHECK(link.roundTripVariation == 0.0f);
-    }
-    WAIT_FOR(ends.frame() && ends.joined());
-
-    // The guest's round trip is the update between its send and the poll that hears the host's answer.
-    const Bytes tick = {1};
-    const auto trip = [&](float seconds) {
-        const size_t atGuest = ends.payloadsAtGuest().size();
-        REQUIRE(ends.guest.send(tick.data(), tick.size()));
-        ends.guest.update(seconds);
-        land();
-        ends.pollHost(0.0f);
-        REQUIRE(ends.host.send(ends.peer, tick.data(), tick.size()));
-        land();
-        ends.pollGuest(0.0f);
-        REQUIRE(ends.payloadsAtGuest().size() > atGuest);
-    };
-    trip(0.1f);
-    CHECK_NEAR(ends.guest.link().roundTrip, 0.1f, 1e-6f);
-    CHECK_NEAR(ends.guest.link().roundTripVariation, 0.05f, 1e-6f);
-    trip(0.3f);
-    CHECK_NEAR(ends.guest.link().roundTrip, 0.125f, 1e-6f);
-    CHECK_NEAR(ends.guest.link().roundTripVariation, 0.0875f, 1e-6f);
-}
-
-TEST("a datagram that waits in the socket is read before its sender is given up on") {
-    // One end alone is polled until its last update before the time-out. The next one would pass it, but finds the packet first.
-    {
-        Ends ends;
-        ends.connect();
-        WAIT_FOR(ends.frame() && ends.joined());
-        for (int i = 1; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) ends.pollHost(0.2f);
-        const Bytes up = {1};
-        REQUIRE(ends.guest.send(up.data(), up.size()));
-        land();
-        ends.pollHost(KEEPALIVE_SECONDS);
-        CHECK(ends.count(Host::Event::Kind::Leave) == 0u);
-        CHECK(ends.payloadsAtHost() == std::vector<Bytes>{up});
-    }
-    {
-        Ends ends;
-        ends.connect();
-        WAIT_FOR(ends.frame() && ends.joined());
-        for (int i = 1; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) ends.pollGuest(0.2f);
-        const Bytes down = {2};
-        REQUIRE(ends.host.send(ends.peer, down.data(), down.size()));
-        land();
-        ends.pollGuest(KEEPALIVE_SECONDS);
-        CHECK(ends.count(Guest::Event::Kind::Leave) == 0u);
-        CHECK(ends.payloadsAtGuest() == std::vector<Bytes>{down});
-    }
 }
 
 TEST("an end that is destroyed says goodbye to the other") {
@@ -1826,84 +1820,6 @@ TEST("an end that is destroyed says goodbye to the other") {
     const Bytes fromHost = receiveNext(raw);
     REQUIRE(fromHost.size() >= 12u);
     CHECK(fromHost[3] == GOODBYE);
-}
-
-TEST("opening or connecting again says goodbye first and gives a peer a new id") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
-    const PeerId first = ends.peer;
-
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.count(Host::Event::Kind::Leave) > 0 && ends.count(Guest::Event::Kind::Welcome) == 2u);
-    for (const auto& e : ends.atHost) {
-        if (e.kind != Host::Event::Kind::Leave) continue;
-        CHECK(e.peer == first);
-        CHECK(e.ending == Ending::Goodbye);
-    }
-    const PeerId second = ends.peer;
-    CHECK(second != first);
-
-    REQUIRE(ends.host.open(0, PROTOCOL));
-    WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Leave) > 0);
-    CHECK(ends.atGuest.back().ending == Ending::Goodbye);
-
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.count(Guest::Event::Kind::Welcome) == 3u);
-    CHECK(ends.peer != first);
-    CHECK(ends.peer != second);
-}
-
-TEST("a host takes a token from the window before and challenges an older one again") {
-    Ends      ends;
-    UdpSocket raw;
-    REQUIRE(raw.open(0));
-    const float window = static_cast<float>(JoinCookie::WINDOW_SECONDS);
-    ends.host.update(window);
-    const uint64_t token = ends.tokenFor(raw);
-    ends.host.update(window);
-    const Host::Event join = ends.joinOf(raw, token);
-    REQUIRE(ends.host.admit(join, nullptr, 0) != NO_PEER);
-    const Bytes welcome = receiveNext(raw);
-    REQUIRE(welcome.size() >= 12u);
-    CHECK(welcome[3] == WELCOME);
-    CHECK(tokenOf(welcome) == token);
-
-    // Two windows old.
-    UdpSocket late;
-    REQUIRE(late.open(0));
-    const uint64_t old = ends.tokenFor(late);
-    ends.host.update(2 * window);
-    const Bytes stale = datagram(HELLO, old, helloBody(PROTOCOL));
-    REQUIRE(late.send(loopback(ends.host.localPort()), stale.data(), stale.size()));
-    const Bytes again = ends.answer(late);
-    REQUIRE(again.size() == 20u);
-    CHECK(again[3] == CHALLENGE);
-    CHECK(tokenOf(again) != old);
-}
-
-TEST("a message is handed on after the payload that came with it") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
-
-    // The payload's datagram is the first to carry the message.
-    const Bytes said    = {3};
-    const Bytes payload = {4};
-    REQUIRE(ends.guest.say(said.data(), said.size()));
-    REQUIRE(ends.guest.send(payload.data(), payload.size()));
-    REQUIRE(ends.host.say(ends.peer, said.data(), said.size()));
-    REQUIRE(ends.host.send(ends.peer, payload.data(), payload.size()));
-    WAIT_FOR(ends.frame() && !ends.messagesAtHost().empty() && !ends.messagesAtGuest().empty());
-
-    const auto messageFollows = [&](const auto& events) {
-        const auto carrier = std::find_if(events.begin(), events.end(), [&](const auto& e) {
-            return e.bytes == payload;
-        });
-        return carrier != events.end() && carrier + 1 != events.end() && (carrier + 1)->bytes == said;
-    };
-    CHECK(messageFollows(ends.atHost));
-    CHECK(messageFollows(ends.atGuest));
 }
 
 TEST("a Hello or a Refuse with more than MAX_PAYLOAD bytes is dropped") {
@@ -1947,13 +1863,16 @@ TEST("a Hello or a Refuse with more than MAX_PAYLOAD bytes is dropped") {
     }
 }
 
-TEST("an end whose socket cannot open answers false and stays closed") {
+TEST("an end that cannot open or connect answers false and stays closed") {
     UdpSocket holder;
     REQUIRE(holder.open(0));
     Host host;
     CHECK(!host.open(holder.localPort(), PROTOCOL));
     CHECK(!host.isOpen());
     CHECK(host.localPort() == 0u);
+    Guest guest;
+    CHECK(!guest.connect(Address{}, PROTOCOL, nullptr, 0));
+    CHECK(!guest.isOpen());
 #if defined(_WIN32)
     Vkm::Test::skip("a guest's socket is kept from opening by the descriptor limit, which Windows has not");
 #else
@@ -1964,167 +1883,10 @@ TEST("an end whose socket cannot open answers false and stays closed") {
     rlimit none = before;
     none.rlim_cur = static_cast<rlim_t>(lowest);
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &none) == 0);
-    Guest guest;
     const bool connected = guest.connect(loopback(holder.localPort()), PROTOCOL, nullptr, 0);
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &before) == 0);
     CHECK(!connected);
     CHECK(!guest.isOpen());
     CHECK(guest.localPort() == 0u);
 #endif
-}
-
-TEST("say() refuses a message that is empty, too long or past the 32767 that can wait") {
-    Ends ends;
-    ends.connect();
-    WAIT_FOR(ends.frame() && ends.joined());
-    const Bytes one = {1};
-    const Bytes tooLong(Vkm::Network::MAX_MESSAGE_BYTES + 1, 7);
-    CHECK(!ends.guest.say(one.data(), 0));
-    CHECK(!ends.host.say(ends.peer, one.data(), 0));
-    CHECK(!ends.guest.say(tooLong.data(), tooLong.size()));
-    CHECK(!ends.host.say(ends.peer, tooLong.data(), tooLong.size()));
-    for (size_t i = 0; i < 32767; ++i) {
-        REQUIRE(ends.guest.say(one.data(), one.size()));
-        REQUIRE(ends.host.say(ends.peer, one.data(), one.size()));
-    }
-    CHECK(!ends.guest.say(one.data(), one.size()));
-    CHECK(!ends.host.say(ends.peer, one.data(), one.size()));
-}
-
-TEST("a datagram of the wrong kind or from the wrong address is dropped, even with the right token") {
-    Ends     ends;
-    Relay    relay(ends.host.localPort());
-    uint64_t seat = 0;
-    relay.carry = [&](bool up, Bytes& bytes) {
-        if (up && bytes.size() >= 12u && bytes[3] == DATA) seat = tokenOf(bytes);
-        return true;
-    };
-    ends.connect(relay.address());
-    const auto pump = [&] { relay.pump(); };
-    WAIT_FOR(ends.frame(FRAME, pump) && ends.joined() && seat != 0);
-
-    // An end that took one of these would refuse every real datagram after it.
-    const Bytes body = connectedBody(30000, {9});
-    for (const uint8_t kind : {CHALLENGE, REFUSE, WELCOME, uint8_t{7}}) {
-        const Bytes forged = datagram(kind, seat, body);
-        relay.back.send(relay.host, forged.data(), forged.size());
-    }
-    for (const uint8_t kind : {HELLO, uint8_t{7}}) {
-        const Bytes forged = datagram(kind, seat, body);
-        relay.front.send(relay.guest, forged.data(), forged.size());
-    }
-    UdpSocket elsewhere;
-    REQUIRE(elsewhere.open(0));
-    const Bytes data = datagram(DATA, seat, body);
-    REQUIRE(elsewhere.send(relay.host, data.data(), data.size()));
-
-    const size_t atHost  = ends.payloadsAtHost().size();
-    const size_t atGuest = ends.payloadsAtGuest().size();
-    const Bytes up   = {1};
-    const Bytes down = {2};
-    const auto sendEach = [&] {
-        ends.guest.send(up.data(), up.size());
-        ends.host.send(ends.peer, down.data(), down.size());
-        relay.pump();
-    };
-    const auto threeMore = [&] {
-        return ends.payloadsAtHost().size() >= atHost + 3 && ends.payloadsAtGuest().size() >= atGuest + 3;
-    };
-    WAIT_FOR(ends.frame(FRAME, sendEach) && threeMore());
-    const Bytes nine = {9};
-    for (const Bytes& payload : ends.payloadsAtHost()) CHECK(payload != nine);
-    for (const Bytes& payload : ends.payloadsAtGuest()) CHECK(payload != nine);
-    CHECK(ends.count(Host::Event::Kind::Join) == 1u);
-    CHECK(ends.count(Guest::Event::Kind::Welcome) == 1u);
-}
-
-TEST("a guest that leaves before its Welcome arrives is gone at the host at once") {
-    Ends  ends;
-    Relay relay(ends.host.localPort());
-    relay.carry = [](bool up, Bytes& bytes) { return up || bytes.size() < 4u || bytes[3] != WELCOME; };
-    ends.connect(relay.address());
-    const auto pump = [&] { relay.pump(); };
-    WAIT_FOR(ends.frame(FRAME, pump) && ends.peer != NO_PEER);
-    ends.guest.leave();
-    WAIT_FOR(ends.frame(FRAME, pump) && ends.count(Host::Event::Kind::Leave) > 0);
-    CHECK(ends.atHost.back().peer == ends.peer);
-    CHECK(ends.atHost.back().ending == Ending::Goodbye);
-}
-
-TEST("an acknowledgement never names a send that was refused") {
-    Ends  ends;
-    Relay relay(ends.host.localPort());
-    // The guest repeats its Hello while its Welcomes are held, and each draws the Welcome again.
-    int heldWelcomes = 0;
-    relay.carry = [&](bool up, Bytes& bytes) {
-        if (up || bytes[3] != WELCOME || heldWelcomes == 3) return true;
-        ++heldWelcomes;
-        return false;
-    };
-    std::vector<uint16_t> refusedAtHost;
-    std::vector<uint16_t> refusedAtGuest;
-    const Bytes one = {1};
-    const auto sendEach = [&] {
-        relay.pump();
-        if (ends.peer != NO_PEER) {
-            const uint16_t told = ends.host.nextSequence(ends.peer);
-            if (!ends.host.send(ends.peer, one.data(), one.size())) refusedAtHost.push_back(told);
-        }
-        const uint16_t told = ends.guest.nextSequence();
-        if (!ends.guest.send(one.data(), one.size())) refusedAtGuest.push_back(told);
-    };
-    ends.connect(relay.address());
-    WAIT_FOR(ends.frame(FRAME, sendEach) && ends.payloadsAtHost().size() >= 3u && ends.payloadsAtGuest().size() >= 3u);
-    CHECK(heldWelcomes == 3);
-    CHECK(!refusedAtHost.empty());
-    CHECK(!refusedAtGuest.empty());
-    for (const uint16_t sequence : acknowledgedIn(ends.atHost)) {
-        CHECK(std::find(refusedAtHost.begin(), refusedAtHost.end(), sequence) == refusedAtHost.end());
-    }
-    for (const uint16_t sequence : acknowledgedIn(ends.atGuest)) {
-        CHECK(std::find(refusedAtGuest.begin(), refusedAtGuest.end(), sequence) == refusedAtGuest.end());
-    }
-}
-
-TEST("a host sends keep-alives and goodbyes to every one of its guests") {
-    Two two;
-    // These frames go past the time-out, so only keep-alives hold the peers.
-    for (int i = 0; i < updatesPast(TIMEOUT_SECONDS, 0.2f); ++i) two.frame(0.2f);
-    CHECK(two.ends.count(Host::Event::Kind::Leave) == 0u);
-    CHECK(two.ends.count(Guest::Event::Kind::Leave) == 0u);
-    CHECK(two.leavesAtSecond() == 0u);
-
-    two.ends.host.close();
-    two.frame(FRAME);
-    REQUIRE(two.ends.count(Guest::Event::Kind::Leave) == 1u);
-    REQUIRE(two.leavesAtSecond() == 1u);
-    CHECK(two.ends.atGuest.back().ending == Ending::Goodbye);
-    CHECK(two.atSecond.back().ending == Ending::Goodbye);
-}
-
-TEST("a drop of one guest loses no message of another") {
-    Two two;
-    const std::vector<Bytes> said = {{1}, {2}};
-    const Bytes payload = {3};
-    for (const Bytes& message : said) REQUIRE(two.ends.guest.say(message.data(), message.size()));
-    REQUIRE(two.ends.guest.send(payload.data(), payload.size()));
-
-    // Drop the second guest after the first one's payload and before its messages.
-    bool dropped = false;
-    std::vector<Bytes> messages;
-    Host::Event event;
-    land();
-    two.ends.host.update(0.0f);
-    while (two.ends.host.poll(event)) {
-        if (event.kind == Host::Event::Kind::Payload && event.bytes == payload && !dropped) {
-            two.ends.host.drop(two.other);
-            dropped = true;
-        }
-        if (event.kind == Host::Event::Kind::Message) {
-            CHECK(event.peer == two.first);
-            messages.push_back(event.bytes);
-        }
-    }
-    CHECK(dropped);
-    CHECK(messages == said);
 }

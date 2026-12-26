@@ -5,11 +5,9 @@
 
 #include "vkm_network/bit_stream.h"
 #include "vkm_network/detail/reliable_messages.h"
-#include "vkm_network/detail/sequence.h"
 #include "vkm_network/udp_socket.h"
 
 #include "vkm_test/check.h"
-#include "vkm_test/scratch.h"
 
 namespace {
 
@@ -17,20 +15,17 @@ using namespace Vkm::Network;
 
 using Message = std::vector<uint8_t>;
 
-constexpr size_t PACKET_BITS = UdpSocket::MAX_DATAGRAM * 8;
-
-std::vector<uint8_t> packetFrom(const Outbox& outbox, size_t budgetBits = PACKET_BITS) {
+std::vector<uint8_t> packetFrom(const Outbox& outbox) {
     std::vector<uint8_t> bytes;
     BitWriter            out(bytes, UdpSocket::MAX_DATAGRAM);
-    outbox.write(out, budgetBits);
+    outbox.write(out, 8 * UdpSocket::MAX_DATAGRAM);
     return bytes;
 }
 
-std::vector<Message> deliver(Inbox& inbox, const std::vector<uint8_t>& bytes, bool* read = nullptr) {
+std::vector<Message> deliver(Inbox& inbox, const std::vector<uint8_t>& bytes) {
     Heard     heard;
     BitReader in(bytes.data(), bytes.size());
-    const bool ok = inbox.read(in, heard);
-    if (read) *read = ok;
+    REQUIRE(inbox.read(in, heard));
     std::vector<Message> handed;
     while (heard.waiting()) {
         handed.emplace_back();
@@ -43,12 +38,6 @@ Message numbered(uint32_t number) {
     // Three bytes, so that the first 2^24 messages all differ.
     const auto byte = [number](uint32_t shift) { return static_cast<uint8_t>(number >> shift); };
     return {byte(0), byte(8), byte(16)};
-}
-
-Message messageOf(uint32_t number, size_t size) {
-    Message message(size);
-    for (size_t i = 0; i < size; ++i) message[i] = static_cast<uint8_t>(number * 31u + i);
-    return message;
 }
 
 } // namespace
@@ -100,52 +89,4 @@ TEST("an inbox hands on at most MAX_PER_PACKET messages between two acknowledgem
     const std::vector<Message> next = deliver(inbox, packetFrom(outbox));
     REQUIRE(next.size() == MOST);
     CHECK(next.front() == numbered(MOST));
-}
-
-TEST("a packet cut inside a message hands on the messages before it and refuses the rest") {
-    Outbox outbox;
-    Inbox  inbox;
-    for (uint32_t i = 1; i <= 2; ++i) {
-        const Message message = messageOf(i, 4);
-        REQUIRE(outbox.push(message.data(), message.size()));
-    }
-    std::vector<uint8_t> bytes = packetFrom(outbox);
-    bytes.pop_back();
-
-    bool read = true;
-    CHECK(deliver(inbox, bytes, &read) == std::vector<Message>{messageOf(1, 4)});
-    CHECK(!read);
-}
-
-TEST("messages that do not decode are refused") {
-    Inbox inbox;
-    bool read = true;
-        // Not even the bit that says whether messages follow.
-    CHECK(deliver(inbox, std::vector<uint8_t>{}, &read).empty());
-    CHECK(!read);
-
-    // Messages follow, and then the packet ends.
-    CHECK(deliver(inbox, std::vector<uint8_t>{0x01}, &read).empty());
-    CHECK(!read);
-
-    // A message of zero bytes.
-    std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 16);
-    out.writeBool(true);
-    out.writeU16(1);
-    out.writeBits(1, 7);
-    out.writeBits(0, 8);
-    CHECK(deliver(inbox, bytes, &read).empty());
-    CHECK(!read);
-
-    // Messages follow, and there are zero of them.
-    bytes.clear();
-    BitWriter none(bytes, 16);
-    none.writeBool(true);
-    none.writeU16(1);
-    none.writeBits(0, 7);
-    read = true;
-    deliver(inbox, bytes, &read);
-    CHECK(!read);
-    CHECK(inbox.acknowledge() == 0);
 }

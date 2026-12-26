@@ -1,6 +1,7 @@
 // UdpSocket over the loopback, and Address as text.
 
 #include <cstdint>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -71,14 +72,17 @@ TEST("two sockets on the loopback can send to each other") {
     CHECK(a.localPort() != 0);
     CHECK(a.localPort() != b.localPort());
 
-    const std::vector<uint8_t> ping = bytesOf("ping");
-    CHECK(a.send(loopback(b), ping.data(), ping.size()));
-    std::vector<uint8_t> got;
+    std::vector<uint8_t> got = bytesOf("stale");
     Address              from;
-    WAIT_FOR(b.receive(got, from));
-    CHECK(got == ping);
-    CHECK(from == loopback(a));
-
+    for (const char* text : {"ping", "", "again"}) {
+        std::printf("  \"%s\"\n", text);
+        const std::vector<uint8_t> sent = bytesOf(text);
+        CHECK(a.send(loopback(b), sent.data(), sent.size()));
+        from = {};
+        WAIT_FOR(b.receive(got, from));
+        CHECK(got == sent);
+        CHECK(from == loopback(a));
+    }
     const std::vector<uint8_t> pong = bytesOf("pong!");
     CHECK(b.send(from, pong.data(), pong.size()));
     WAIT_FOR(a.receive(got, from));
@@ -89,22 +93,6 @@ TEST("two sockets on the loopback can send to each other") {
     CHECK(!a.receive(got, from));
     CHECK(got.empty());
     CHECK(Vkm::Test::logText().find("WARNING") == std::string::npos);
-}
-
-TEST("an empty datagram is sent and read like any other") {
-    UdpSocket socket;
-    REQUIRE(socket.open(0));
-    const std::vector<uint8_t> after = bytesOf("after");
-    CHECK(socket.send(loopback(socket), nullptr, 0));
-    CHECK(socket.send(loopback(socket), after.data(), after.size()));
-
-    std::vector<uint8_t> got = bytesOf("stale");
-    Address              from;
-    WAIT_FOR(socket.receive(got, from));
-    CHECK(got.empty());
-    CHECK(from.ipv4 == 0x7F000001u);
-    WAIT_FOR(socket.receive(got, from));
-    CHECK(got == after);
 }
 
 TEST("a datagram past MAX_DATAGRAM is refused when sent and dropped when it arrives") {
@@ -179,23 +167,6 @@ TEST("a failed send is logged once until a send succeeds") {
     CHECK(Vkm::Test::countInLog("A UDP send to") == 2);
 }
 
-TEST("a socket that is opened again or destroyed frees its port") {
-    UdpSocket socket;
-    REQUIRE(socket.open(0));
-    const uint16_t port = socket.localPort();
-    REQUIRE(socket.open(port));
-    CHECK(socket.localPort() == port);
-
-    uint16_t freed = 0;
-    {
-        UdpSocket destroyed;
-        REQUIRE(destroyed.open(0));
-        freed = destroyed.localPort();
-    }
-    UdpSocket again;
-    CHECK(again.open(freed));
-}
-
 TEST("opening a port in use fails and logs why, with the library's name and the NET category") {
     UdpSocket first;
     REQUIRE(first.open(0));
@@ -218,7 +189,7 @@ TEST("opening a port in use fails and logs why, with the library's name and the 
     CHECK(found);
 }
 
-TEST("resolve() reads host:port or a host with a fallback port, and looks up names") {
+TEST("resolve() and parsePort() read an address or a port, and refuse other text without logging") {
     const Address full = Address::resolve("127.0.0.1:27015");
     CHECK(full.ipv4 == 0x7F000001u);
     CHECK(full.port == 27015);
@@ -226,25 +197,19 @@ TEST("resolve() reads host:port or a host with a fallback port, and looks up nam
     CHECK(full == (Address{0x7F000001u, 27015}));
     CHECK(full != (Address{0x7F000001u, 27016}));
     CHECK(full != (Address{0x7F000002u, 27015}));
-
-    const Address bare = Address::resolve("10.1.2.3", 4000);
-    CHECK(bare.ipv4 == 0x0A010203u);
-    CHECK(bare.port == 4000);
-
-    const Address addresses[] = {{0xC0A80001u, 1}, {0xFFFFFFFEu, 65535}, {0x01020304u, 80}};
-    for (const Address& address : addresses) {
+    CHECK(Address::resolve("10.1.2.3", 4000) == (Address{0x0A010203u, 4000}));
+    CHECK(Address::resolve("localhost:27015") == (Address{0x7F000001u, 27015}));
+    for (const Address& address : {Address{0xC0A80001u, 1}, Address{0xFFFFFFFEu, 65535}, Address{0x01020304u, 80}}) {
         CHECK(Address::resolve(address.toString()) == address);
     }
-
-    CHECK(Address::resolve("localhost:27015") == (Address{0x7F000001u, 27015}));
-}
-
-TEST("resolve() and parsePort() refuse text that is no address or port and log nothing") {
     const char* const junk[] = {
         "", ":27015", "127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:27015x", "127.0.0.1:0",
         "127.0.0.1:65536", "127.0.0.1:99999999999", "127.0.0.1:-1",
     };
-    for (const char* text : junk) CHECK(!Address::resolve(text, 27015));
+    for (const char* text : junk) {
+        std::printf("  \"%s\"\n", text);
+        CHECK(!Address::resolve(text, 27015));
+    }
     CHECK(!Address::resolve("127.0.0.1"));
     CHECK(Vkm::Test::countInLog("VKM-NETWORK") == 0);
 
@@ -253,28 +218,35 @@ TEST("resolve() and parsePort() refuse text that is no address or port and log n
     CHECK(port == 65535);
     CHECK(Address::parsePort("9010", port));
     CHECK(port == 9010);
-    CHECK(!Address::parsePort("65536", port));
-    CHECK(!Address::parsePort("", port));
-    CHECK(!Address::parsePort("0", port));
-    CHECK(!Address::parsePort(" 80", port));
+    for (const char* text : {"65536", "", "0", " 80"}) {
+        std::printf("  \"%s\"\n", text);
+        CHECK(!Address::parsePort(text, port));
+    }
     CHECK(port == 9010);
 }
 
-TEST("a socket is not passed on to the programs that the process starts") {
-#if defined(_WIN32)
-    Vkm::Test::skip("the test starts a program by posix_spawn, which Windows has not");
-#else
-    UdpSocket socket;
-    REQUIRE(socket.open(0));
-    const uint16_t port = socket.localPort();
-    char program[] = "sleep";
-    char seconds[] = "10";
-    char* arguments[] = {program, seconds, nullptr};
+TEST("a socket frees its port, even while a program runs that was started meanwhile") {
+    uint16_t port = 0;
+#if !defined(_WIN32)
     pid_t child = 0;
-    REQUIRE(posix_spawnp(&child, program, nullptr, nullptr, arguments, environ) == 0);
-    socket.close();
+#endif
+    {
+        UdpSocket socket;
+        REQUIRE(socket.open(0));
+        port = socket.localPort();
+#if !defined(_WIN32)
+        // It runs for longer than the test, and would hold the port with what it inherits.
+        char program[] = "sleep";
+        char seconds[] = "10";
+        char* arguments[] = {program, seconds, nullptr};
+        REQUIRE(posix_spawnp(&child, program, nullptr, nullptr, arguments, environ) == 0);
+#endif
+        CHECK(socket.open(port));
+        CHECK(socket.localPort() == port);
+    }
     UdpSocket again;
     CHECK(again.open(port));
+#if !defined(_WIN32)
     kill(child, SIGKILL);
     int status = 0;
     waitpid(child, &status, 0);

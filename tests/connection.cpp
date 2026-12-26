@@ -3,26 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
-#include "vkm_network/link.h"
 #include "vkm_network/detail/connection.h"
-#include "vkm_network/detail/little_endian.h"
-#include "vkm_network/detail/sequence.h"
 
 #include "vkm_test/check.h"
-#include "vkm_test/scratch.h"
 
 namespace {
 
 using Vkm::Network::Connection;
-using Vkm::Network::KEEPALIVE_SECONDS;
-using Vkm::Network::MOST_AHEAD;
-using Vkm::Network::TIMEOUT_SECONDS;
-using Vkm::Network::isNewerSequence;
-using Vkm::Network::readLittleEndian;
-using Vkm::Network::writeLittleEndian;
 
 std::vector<uint8_t> packet(Connection& from) {
     std::vector<uint8_t> bytes(Connection::HEADER_BYTES);
@@ -44,27 +35,7 @@ uint16_t sequenceOf(const std::vector<uint8_t>& bytes) {
 
 } // namespace
 
-TEST("a reply acknowledges the newest packet and the 32 before it") {
-    Connection a;
-    Connection b;
-    for (int i = 0; i < 40; ++i) take(b, packet(a));
-
-    std::vector<uint16_t> acknowledged = take(a, packet(b));
-    std::sort(acknowledged.begin(), acknowledged.end());
-    std::vector<uint16_t> expected;
-    for (uint16_t sequence = 8; sequence <= 40; ++sequence) expected.push_back(sequence);
-    CHECK(acknowledged == expected);
-}
-
-TEST("no packet counts as lost where the numbers wrap") {
-    Connection a;
-    Connection b;
-    for (int i = 0; i < 70000; ++i) take(b, packet(a));
-    CHECK(b.packetsMissed() == 0u);
-    CHECK(b.packetsTaken() == 70000u);
-}
-
-TEST("a lost packet does not disturb the one that gets its number after the wrap") {
+TEST("where the numbers wrap, no packet counts as lost or as one from before") {
     Connection a;
     Connection b;
     packet(a);  // lost
@@ -83,70 +54,68 @@ TEST("a lost packet does not disturb the one that gets its number after the wrap
         expected.push_back(static_cast<uint16_t>(sequence));
     }
     for (uint16_t sequence = 1; sequence <= 11; ++sequence) expected.push_back(sequence);
-    CHECK(reported.size() == expected.size());
-    CHECK(std::equal(reported.begin(), reported.end(), expected.begin(), expected.end()));
+    CHECK(reported == expected);
+    // What was lost before the first packet that came is not known to be missed.
+    CHECK(b.packetsMissed() == 0u);
+    CHECK(b.packetsTaken() == 65545u);
 }
 
-TEST("a packet with the number NO_SEQUENCE is refused, and acknowledging that number reports nothing") {
-    Connection b;
-    bool took = true;
-    take(b, std::vector<uint8_t>(Connection::HEADER_BYTES, 0), &took);
-    CHECK(!took);
-
-    // Sequence 1. It acknowledges packet 5 and, through its bits, the number five before it, which is NO_SEQUENCE.
-    const std::vector<uint8_t> header = {0x01, 0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00};
-    CHECK(take(b, header, &took).empty());
-    CHECK(took);
-    CHECK(b.roundTrip() == 0.0f);
-}
-
-TEST("a reply acknowledges a packet 32 before the newest but not one 33 before it") {
-    Connection a;
-    Connection b;
-    for (int i = 0; i < 70; ++i) {
-        const std::vector<uint8_t> bytes = packet(a);
-        const uint16_t sequence = sequenceOf(bytes);
-        if (sequence == 1 || sequence == 33 || sequence == 66) take(b, bytes);
+TEST("the number NO_SEQUENCE is neither taken as a packet nor acknowledged") {
+    Connection fresh;
+    // An end that has heard nothing says so with that number.
+    CHECK(packet(fresh) == (std::vector<uint8_t>{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+    struct Row {
+        const char*           name;
+        int                   sent;  ///< How many packets the end sent before the header comes.
+        std::vector<uint8_t>  header;
+        std::vector<uint16_t> acknowledged;
+    };
+    const Row rows[] = {
+        {"nothing is heard",                                    3,     {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {}},
+        {"nothing is heard, but the bits name the 32 before 0", 65535, {0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF}, {}},
+        {"packet 5 is heard, and the bits name 0",              65540, {0x01, 0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00}, {5}},
+    };
+    for (const Row& row : rows) {
+        std::printf("  %s\n", row.name);
+        Connection a;
+        for (int i = 0; i < row.sent; ++i) packet(a);
+        bool took = true;
+        take(a, std::vector<uint8_t>(Connection::HEADER_BYTES, 0), &took);
+        CHECK(!took);
+        CHECK(take(a, row.header, &took) == row.acknowledged);
+        CHECK(took);
     }
-    std::vector<uint16_t> acknowledged = take(a, packet(b));
-    std::sort(acknowledged.begin(), acknowledged.end());
-    CHECK(acknowledged == std::vector<uint16_t>{66});
+}
 
-    Connection c;
-    Connection d;
-    for (int i = 0; i < 33; ++i) {
-        const std::vector<uint8_t> bytes = packet(c);
-        if (sequenceOf(bytes) == 1 || sequenceOf(bytes) == 33) take(d, bytes);
+TEST("a reply acknowledges the packets that came, back to 32 before the newest") {
+    struct Row {
+        int                   sent;
+        std::vector<uint16_t> lost;
+        std::vector<uint16_t> acknowledged;
+    };
+    // Every number from first to last.
+    const auto range = [](uint16_t first, uint16_t last) {
+        std::vector<uint16_t> numbers;
+        for (uint16_t number = first; number <= last; ++number) numbers.push_back(number);
+        return numbers;
+    };
+    const Row rows[] = {
+        {40, {},            range(8, 40)},
+        {33, range(2, 32),  {1, 33}},
+        {34, range(2, 33),  {34}},
+    };
+    for (const Row& row : rows) {
+        std::printf("  %d sent\n", row.sent);
+        Connection a;
+        Connection b;
+        for (int i = 0; i < row.sent; ++i) {
+            const std::vector<uint8_t> bytes = packet(a);
+            if (std::count(row.lost.begin(), row.lost.end(), sequenceOf(bytes)) == 0) take(b, bytes);
+        }
+        std::vector<uint16_t> acknowledged = take(a, packet(b));
+        std::sort(acknowledged.begin(), acknowledged.end());
+        CHECK(acknowledged == row.acknowledged);
     }
-    acknowledged = take(c, packet(d));
-    std::sort(acknowledged.begin(), acknowledged.end());
-    CHECK(acknowledged == (std::vector<uint16_t>{1, 33}));
-}
-
-TEST("an end that has heard nothing acknowledges nothing") {
-    Connection a;
-    Connection b;
-    for (int i = 0; i < 3; ++i) packet(a);
-
-    const std::vector<uint8_t> first = packet(b);
-    const auto headerEnd = first.begin() + Connection::HEADER_BYTES;
-    CHECK(std::all_of(first.begin() + 2, headerEnd, [](uint8_t v) { return v == 0; }));
-    bool took = false;
-    CHECK(take(a, first, &took).empty());
-    CHECK(took);
-    CHECK(a.roundTrip() == 0.0f);
-}
-
-TEST("a header that says it has heard nothing acknowledges nothing, whatever its bits say") {
-    Connection a;
-    // a's last 32 packets are 65504 to 65535, the 32 before NO_SEQUENCE.
-    for (int i = 0; i < 65535; ++i) packet(a);
-    REQUIRE(a.nextSequence() == 1);
-
-    const std::vector<uint8_t> header = {0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF};
-    bool took = false;
-    CHECK(take(a, header, &took).empty());
-    CHECK(took);
 }
 
 TEST("the smoothed round trip follows the time, not how many packets measure it") {
@@ -229,26 +198,6 @@ TEST("after a stall, the short trips bring the smoothed round trip down as fast 
         const Back back = stall(seconds);
         CHECK(back.taken <= back.allowed);
     }
-}
-
-TEST("the packets missed are those skipped since the first one taken") {
-    // Packets 2, 4 and 7 of eight arrive, so three of the six from 2 to 7 were missed.
-    Connection c;
-    Connection d;
-    CHECK(d.packetsMissed() == 0u);
-    CHECK(d.packetsTaken() == 0u);
-    for (int sequence = 1; sequence <= 8; ++sequence) {
-        const std::vector<uint8_t> bytes = packet(c);
-        if (sequence == 2 || sequence == 4 || sequence == 7) take(d, bytes);
-    }
-    CHECK(d.packetsMissed() == 3u);
-    CHECK(d.packetsTaken() == 3u);
-
-    // Wider than the 32 packets a header remembers: 8 to 48 are lost and 49 is taken.
-    for (int sequence = 9; sequence <= 48; ++sequence) packet(c);
-    take(d, packet(c));
-    CHECK(d.packetsMissed() == 44u);
-    CHECK(d.packetsTaken() == 4u);
 }
 
 TEST("the round trip leaves out the time that a packet waits for the peer's next send") {

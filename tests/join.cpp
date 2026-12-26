@@ -3,15 +3,12 @@
 #include <cstdint>
 #include <vector>
 
-#include "vkm_network/address.h"
 #include "vkm_network/detail/join_cookie.h"
 #include "vkm_network/detail/sip_hash.h"
 
 #include "vkm_test/check.h"
 
-using Vkm::Network::Address;
 using Vkm::Network::drawToken;
-using Vkm::Network::JoinCookie;
 
 TEST("sipHash24() gives the reference outputs that its authors publish") {
     // The reference implementation's test vectors: the key is 00 01 .. 0f, and the message is 00 01 .. (n - 1). Each output is read as little-endian.
