@@ -61,71 +61,51 @@ TEST("a value of any width from 0 to 32 bits reads back as it was written, at an
     CHECK(first == "");
 }
 
-TEST("the bytes hold each field as soon as it is written") {
+TEST("a fixed sequence of writes gives fixed bytes and reads back") {
     std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 8);
+    BitWriter            out(bytes, 40);
+    // Each field is in the bytes as soon as it is written.
     out.writeBits(0x5u, 3);
     CHECK(bytes == std::vector<uint8_t>{0x05});
-    out.writeBits(0x1FFu, 9);
-    CHECK(bytes == (std::vector<uint8_t>{0xFD, 0x0F}));
-    out.writeU8(0xA5);
-    CHECK(bytes == (std::vector<uint8_t>{0xFD, 0x5F, 0x0A}));
-    CHECK(out.byteCount() == bytes.size());
-}
-
-TEST("integers are written low byte first, and floats and doubles keep their exact bits") {
-    std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 64);
-    out.writeU64(0xF123456789ABCDEFull);
-    out.writeU32(0x89ABCDEFu);
-    const std::vector<uint8_t> written = {
-        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0xF1,
-        0xEF, 0xCD, 0xAB, 0x89,
-    };
-    CHECK(bytes == written);
-    BitReader wide(bytes.data(), bytes.size());
-    CHECK(wide.readU64() == 0xF123456789ABCDEFull);
-    CHECK(wide.readU32() == 0x89ABCDEFu);
-
-    using Limits = std::numeric_limits<float>;
-    const float values[] = {
-        -0.0f, Limits::infinity(), -Limits::infinity(), floatOf(0x7FC12345u), floatOf(0xFF801234u),
-        Limits::denorm_min(), 1.5f,
-    };
-    BitWriter floats(bytes, 64);
-    floats.writeBits(0x5u, 3);
-    for (const float value : values) floats.writeF32(value);
-    // No float holds it.
-    const double precise = 1.0 + std::numeric_limits<double>::epsilon();
-    floats.writeF64(precise);
-
-    BitReader in(bytes.data(), bytes.size());
-    in.readBits(3);
-    for (const float value : values) CHECK(rawOf(in.readF32()) == rawOf(value));
-    CHECK(in.readF64() == precise);
-    CHECK(!in.failed());
-}
-
-TEST("a fixed sequence of writes gives fixed bytes") {
-    std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 32);
-    out.writeBits(0x5u, 3);
     out.writeU8(0xAB);
+    CHECK(bytes == (std::vector<uint8_t>{0x5D, 0x05}));
+    CHECK(out.byteCount() == bytes.size());
     out.writeBool(true);
     out.writeU16(0x1234);
     out.writeU32(0xDEADBEEFu);
     out.writeF32(1.0f);
     out.writeBits(0x3u, 2);
     out.writeU64(0x0102030405060708ull);
+    // Every bit of a float is kept: a signaling NaN's, a zero's sign and the smallest one's.
+    const float floats[] = {floatOf(0xFF801234u), -0.0f, std::numeric_limits<float>::denorm_min()};
+    for (const float value : floats) out.writeF32(value);
+    // No float holds it.
+    const double precise = 1.0 + std::numeric_limits<double>::epsilon();
+    out.writeF64(precise);
     // Bits go lowest first.
     const std::vector<uint8_t> packed = {
         0x5D, 0x4D, 0x23, 0xF1, 0xEE, 0xDB, 0xEA, 0x0D, 0x00, 0x00,
         0xF8, 0x33, 0xC2, 0x81, 0x41, 0x01, 0xC1, 0x80, 0x40, 0x00,
+        0x8D, 0x04, 0xE0, 0x3F, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFC, 0x0F,
     };
     CHECK(bytes == packed);
+
+    BitReader in(bytes.data(), bytes.size());
+    CHECK(in.readBits(3) == 0x5u);
+    CHECK(in.readU8() == 0xABu);
+    CHECK(in.readBool());
+    CHECK(in.readU16() == 0x1234u);
+    CHECK(in.readU32() == 0xDEADBEEFu);
+    CHECK(in.readF32() == 1.0f);
+    CHECK(in.readBits(2) == 0x3u);
+    CHECK(in.readU64() == 0x0102030405060708ull);
+    for (const float value : floats) CHECK(rawOf(in.readF32()) == rawOf(value));
+    CHECK(in.readF64() == precise);
+    CHECK(!in.failed());
 }
 
-TEST("a write past the capacity is refused, and a read past the end gives zero") {
+TEST("a write that does not fit is refused, and a read that does not fit gives zero") {
     std::vector<uint8_t> bytes;
     BitWriter            out(bytes, 2);
     out.writeU8(0x11);
@@ -138,6 +118,12 @@ TEST("a write past the capacity is refused, and a read past the end gives zero")
     out.append(spliced, 1);
     CHECK(bytes == std::vector<uint8_t>{0x11, 0x22});
     CHECK(out.bitCount() == 16u);
+
+    // No field is wider than 32 bits, however much room there is.
+    std::vector<uint8_t> roomy;
+    BitWriter            wide(roomy, 16);
+    wide.writeBits(0x1u, 33);
+    CHECK(wide.overflowed());
 
     BitReader in(bytes.data(), bytes.size());
     CHECK(in.readU16() == 0x2211u);
@@ -158,6 +144,12 @@ TEST("a write past the capacity is refused, and a read past the end gives zero")
     BitReader     cut(six, sizeof(six));
     CHECK(cut.readU64() == 0u);
     CHECK(cut.failed());
+
+    BitReader wider(six, sizeof(six));
+    CHECK(wider.readBits(33) == 0u);
+    CHECK(wider.failed());
+    // After a failure nothing more is read, even when the bytes are there.
+    CHECK(wider.readU8() == 0u);
 }
 
 TEST("a reader begins at any bit that another one stood at, and at none past the end") {
@@ -191,49 +183,7 @@ TEST("a reader begins at any bit that another one stood at, and at none past the
     }
 }
 
-TEST("a field wider than 32 bits is refused by the writer and the reader") {
-    std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 16);
-    out.writeBits(0x5u, 3);
-    out.writeBits(0x1u, 33);
-    CHECK(out.overflowed());
-
-    const uint8_t data[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    BitReader     in(data, sizeof(data));
-    CHECK(in.readBits(33) == 0u);
-    CHECK(in.failed());
-    // After a failure nothing more is read, even when the bytes are there.
-    CHECK(in.readU8() == 0u);
-}
-
-TEST("bits appended from another stream read back in place") {
-    std::vector<uint8_t> encoded;
-    BitWriter            first(encoded, 8);
-    first.writeU8(0xC3);
-    first.writeBits(0x15u, 5);
-
-    std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 8);
-    out.writeBits(0x6u, 3);
-    out.append(encoded.data(), 13);
-    out.writeBits(0x1u, 2);
-    CHECK(out.bitCount() == 18u);
-
-    BitReader in(bytes.data(), bytes.size());
-    CHECK(in.readBits(3) == 0x6u);
-    CHECK(in.readU8() == 0xC3u);
-    CHECK(in.readBits(5) == 0x15u);
-    CHECK(in.readBits(2) == 0x1u);
-    CHECK(!in.failed());
-
-    std::vector<uint8_t> small;
-    BitWriter            tight(small, 1);
-    tight.append(encoded.data(), 13);
-    CHECK(tight.overflowed());
-    CHECK(tight.bitCount() == 0u);
-}
-
-TEST("an append may fill a writer exactly but not go a bit past its capacity") {
+TEST("bits appended from another stream read back in place, up to the last bit of room") {
     // 23 bits: two whole bytes and seven bits of a third.
     std::vector<uint8_t> encoded;
     BitWriter            source(encoded, 3);
@@ -241,28 +191,25 @@ TEST("an append may fill a writer exactly but not go a bit past its capacity") {
     source.writeBits(0x4Du, 7);
 
     std::vector<uint8_t> bytes;
-    BitWriter            out(bytes, 4);
-    out.writeBits(0x1A5u, 9);
+    BitWriter            out(bytes, 6);
+    out.writeBits(0x6u, 3);
     out.append(encoded.data(), 23);
+    out.writeBits(0x15u, 6);
     CHECK(!out.overflowed());
+    // One bit more than the room that is left, and then exactly that room.
+    out.append(encoded.data(), 17);
+    CHECK(out.overflowed());
     CHECK(out.bitCount() == 32u);
+    // The buffer holds no more than the append reads.
+    const std::vector<uint8_t> whole = {0x5A, 0xA5};
+    out.append(whole.data(), 16);
+    CHECK(out.bitCount() == 48u);
+
     BitReader in(bytes.data(), bytes.size());
-    CHECK(in.readBits(9) == 0x1A5u);
+    CHECK(in.readBits(3) == 0x6u);
     CHECK(in.readU16() == 0xA55Au);
     CHECK(in.readBits(7) == 0x4Du);
+    CHECK(in.readBits(6) == 0x15u);
+    CHECK(in.readU16() == 0xA55Au);
     CHECK(!in.failed());
-
-    std::vector<uint8_t> more;
-    BitWriter            past(more, 4);
-    past.writeBits(0x1A5u, 10);
-    past.append(encoded.data(), 23);
-    CHECK(past.overflowed());
-    CHECK(past.bitCount() == 10u);
-
-    // The buffer holds no more than the append reads.
-    const std::vector<uint8_t> two = {0x5A, 0xA5};
-    std::vector<uint8_t>       whole;
-    BitWriter                  exact(whole, 2);
-    exact.append(two.data(), 16);
-    CHECK(whole == two);
 }

@@ -8,19 +8,11 @@ Open an issue for anything bigger than a fix, so the shape is agreed before the 
 
 ## Build and test
 
-vkmNetwork is developed inside vkmEngine, which pins it at `modules/vkmNetwork` and builds every library's suite beside its own:
+vkmNetwork builds alone, with its suite, as CI does:
 
 ```sh
-git clone --recursive https://github.com/V-KMilev/vkmEngine
-cd vkmEngine
-cmake -B build -G Ninja
-cmake --build build
-ctest --test-dir build -L vkm_network --output-on-failure
-```
-
-It also builds alone, as CI does: from this repository's root,
-
-```sh
+git clone https://github.com/V-KMilev/vkmNetwork
+cd vkmNetwork
 cmake -S ci -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -28,7 +20,7 @@ ctest --test-dir build --output-on-failure
 
 `ci/CMakeLists.txt` is a consumer that adds glm and vkm_log, and vkmTest for the suite, and fails the build on a warning in the library or its suite.
 
-Work in `modules/vkmNetwork`, a checkout of this repository, and run the engine's suites too: they use the library as a game does. The engine's [CONTRIBUTING.md](https://github.com/V-KMilev/vkmEngine/blob/master/CONTRIBUTING.md#build-and-test) has the rest.
+It is developed inside vkmEngine, which pins it at `modules/vkmNetwork`, a checkout of this repository. The engine does not build this suite. Run the engine's own tests on a change too, as they use the library as a game does. The engine's [CONTRIBUTING.md](https://github.com/V-KMilev/vkmEngine/blob/master/CONTRIBUTING.md#build-and-test) says how.
 
 ## What a pull request needs
 

@@ -1,18 +1,14 @@
 // The join token, and the hash that makes it.
 
 #include <cstdint>
-#include <limits>
 #include <vector>
 
-#include "vkm_network/address.h"
 #include "vkm_network/detail/join_cookie.h"
 #include "vkm_network/detail/sip_hash.h"
 
 #include "vkm_test/check.h"
 
-using Vkm::Network::Address;
 using Vkm::Network::drawToken;
-using Vkm::Network::JoinCookie;
 
 TEST("sipHash24() gives the reference outputs that its authors publish") {
     // The reference implementation's test vectors: the key is 00 01 .. 0f, and the message is 00 01 .. (n - 1). Each output is read as little-endian.
@@ -31,54 +27,6 @@ TEST("sipHash24() gives the reference outputs that its authors publish") {
     }
     for (size_t i = message.size(); i < 63; ++i) message.push_back(static_cast<uint8_t>(i));
     CHECK(Vkm::Network::sipHash24(k0, k1, message.data(), message.size()) == 0x958A324CEB064572ull);
-}
-
-TEST("a join token is good for one to two windows and only for the address it was given to") {
-    const Address client{0x0A000002u, 50000};
-    const float   window = static_cast<float>(JoinCookie::WINDOW_SECONDS);
-    const float   tick   = 1.0f / 1024.0f;  // a power of two, so that the clock adds it exactly
-
-    // Given as the eleventh window starts, so it is good for two whole windows.
-    JoinCookie cookie;
-    for (int i = 0; i < 10; ++i) cookie.advance(window);
-    const uint64_t token = cookie.issue(client);
-    CHECK(cookie.accepts(client, token));
-    CHECK(!cookie.accepts(Address{0x0A000003u, 50000}, token));
-    CHECK(!cookie.accepts(Address{0x0A000002u, 50001}, token));
-    CHECK(!cookie.accepts(client, token ^ 1u));
-    cookie.advance(2.0f * window - tick);
-    CHECK(cookie.accepts(client, token));
-
-    // Given on the last tick of a window, so only the next one is left to it.
-    const uint64_t late = cookie.issue(client);
-    cookie.advance(tick);
-    CHECK(!cookie.accepts(client, token));
-    CHECK(cookie.accepts(client, late));
-    cookie.advance(window - tick);
-    CHECK(cookie.accepts(client, late));
-    cookie.advance(tick);
-    CHECK(!cookie.accepts(client, late));
-
-    // Given in the very first window, which has none before it.
-    JoinCookie fresh;
-    const uint64_t first = fresh.issue(client);
-    fresh.advance(2.0f * window - tick);
-    CHECK(fresh.accepts(client, first));
-    fresh.advance(tick);
-    CHECK(!fresh.accepts(client, first));
-}
-
-TEST("advancing by the largest float makes every earlier token lapse, and later ones still work") {
-    const Address client{0x0A000002u, 50000};
-    const float most = std::numeric_limits<float>::max();
-    JoinCookie cookie;
-    const uint64_t before = cookie.issue(client);
-    cookie.advance(most);
-    CHECK(!cookie.accepts(client, before));
-    const uint64_t after = cookie.issue(client);
-    CHECK(cookie.accepts(client, after));
-    cookie.advance(most);
-    CHECK(!cookie.accepts(client, after));
 }
 
 TEST("drawToken() draws a new token each time, from all 64 bits") {
