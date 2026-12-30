@@ -16,8 +16,8 @@ target_compile_definitions(vkm_network_tests PRIVATE
     VKM_TEST_SUITE="vkm_network"
 )
 target_compile_options(vkm_network_tests PRIVATE ${_vkm_network_warnings})
-# Under a consumer's -ffast-math the compiler would assume that no value is NaN or infinite, which the suite checks for.
-set_source_files_properties(${_vkm_network_test_sources} PROPERTIES COMPILE_OPTIONS -fno-finite-math-only)
+# Under a consumer's -ffast-math the compiler would assume that no value is NaN or infinite and that the sign of a zero does not matter, and the suite checks for both. GCC keeps that sign only where it may not reorder sums.
+set_source_files_properties(${_vkm_network_test_sources} PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only;-fsigned-zeros;-fno-associative-math")
 
 vkm_discover_tests(vkm_network_tests vkm_network)
 
