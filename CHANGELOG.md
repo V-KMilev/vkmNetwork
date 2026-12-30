@@ -2,6 +2,12 @@
 
 Notable changes to vkmNetwork, newest first. Each release is tagged `vX.Y.Z`.
 
+## 1.1.0
+
+- **A guest hears that it is gone.** A program that stood still for longer than its time-out, as on a sleeping computer, went on sending to a host that did not know it any more, and ended later with `Ending::Silence`, as if the host were gone. The host now answers it, and the guest's conversation ends with `Ending::Gone`.
+
+If your code names every `Ending` or every `Refusal` in a `switch`, give it a case for `Gone`. Guests and hosts of 1.0.0 and 1.1.0 can play together, and one of 1.0.0 ends as before.
+
 ## 1.0.0
 
 The first release: the connections between the players of a game. One program opens a `Host`, the others join it with a `Guest`, and the library carries bytes between them over UDP, the same way on Windows and Linux. It does not know what the bytes mean. `vkm_network` is a static library that uses your project's `glm` and `vkm_log`. The [README](README.md) has a first program, and [how it works](docs/how-it-works.md) explains the reasons and lists what goes on the wire.

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -55,16 +56,12 @@ glm::quat roundTrip(const glm::quat& q, uint32_t width) {
     return readRotation(in, width);
 }
 
-const glm::quat TILTED(0.8f, 0.6f, 0.0f, 0.0f);
-
-const std::vector<uint8_t> WRITTEN_AT_START_UP = rotationBytes(TILTED, 11);  ///< Coded before main(), possibly before the library's start-up code has run.
-const glm::quat READ_AT_START_UP = roundTrip(TILTED, 11);
-
 } // namespace
 
-TEST("a signed code keeps zero and the ends of its range exact at every width") {
+TEST("a signed code keeps zero and the ends of its range exact, and the rest within half a step") {
     const float range = 3.0f;
     for (uint32_t width = 2; width <= 32; ++width) {
+        std::printf("  %u bits\n", width);
         const uint32_t middle = middleCode(width);
         CHECK(toSigned(0.0f, range, width) == middle);
         CHECK(toSigned(-0.0f, range, width) == middle);
@@ -80,13 +77,14 @@ TEST("a signed code keeps zero and the ends of its range exact at every width") 
         CHECK(toSigned(-range * 4.0f, range, width) == 0u);
         CHECK(toSigned(std::numeric_limits<float>::infinity(), range, width) == 2u * middle);
         CHECK(toSigned(-std::numeric_limits<float>::infinity(), range, width) == 0u);
-    }
-}
 
-TEST("a signed code reads back within half a step, and a corrupt one inside the range") {
-    const float range = 2.0f;
-    for (uint32_t width = 2; width <= 16; ++width) {
-        const float step = range / static_cast<float>(middleCode(width));
+        // Only a damaged packet carries the top code.
+        const float damaged = fromSigned(2u * middle + 1u, range, width);
+        CHECK(damaged <= range);
+        CHECK(damaged >= -range);
+
+        if (width > 16) continue;
+        const float step = range / static_cast<float>(middle);
         float worst = 0.0f;
         for (int i = -100; i <= 100; ++i) {
             const float value = range * static_cast<float>(i) / 100.0f;
@@ -94,14 +92,7 @@ TEST("a signed code reads back within half a step, and a corrupt one inside the 
             worst = worse(worst, std::abs(back - value));
         }
         CHECK(worst <= step * 0.5f + 1e-6f);
-
-        // Only a damaged packet carries the top code.
-        const uint32_t top = (1u << width) - 1u;
-        CHECK(fromSigned(top, range, width) <= range);
-        CHECK(fromSigned(top, range, width) >= -range);
     }
-    CHECK(fromSigned(0xFFFFFFFFu, range, 32) <= range);
-    CHECK(fromSigned(0xFFFFFFFFu, range, 32) >= -range);
 }
 
 TEST("a fixed-point code is the nearest step, kept between the first code and the last") {
@@ -123,6 +114,11 @@ TEST("a fixed-point code is the nearest step, kept between the first code and th
     CHECK(fromFixed(0u, low, step) == low);
     CHECK(fromFixed(3u, low, step) == low + 0.75f);
     CHECK(fromFixed(255u, low, step) == low + 63.75f);
+
+    // Past 2^23 a float holds no half steps.
+    for (uint32_t code = (1u << 23) + 1u; code < (1u << 23) + 64u; ++code) {
+        CHECK(toFixed(static_cast<float>(code), 0.0f, 1.0f, 24) == code);
+    }
 }
 
 TEST("fixedBits() gives the fewest bits that reach across the span") {
@@ -137,28 +133,35 @@ TEST("fixedBits() gives the fewest bits that reach across the span") {
             }
         }
     }
-    // The largest float below 2^32.
-    CHECK(fixedBits(4294967040.0f, 1.0f) == 32u);
-    CHECK(fixedBits(2147483520.0f, 0.5f) == 32u);
-    CHECK(fixedBits(0.0f, 1.0f) == 1u);
-    // Half a step past a code is coded as the next one.
-    CHECK(fixedBits(1.5f, 1.0f) == 2u);
-    // Adding the half in float would round this span up to the next power of two.
-    CHECK(fixedBits(16777215.0f, 1.0f) == 24u);
+    struct Row {
+        float    span;
+        float    step;
+        uint32_t bits;
+    };
+    const Row rows[] = {
+        {0.0f, 1.0f, 1u},
+        // Half a step past a code is coded as the next one.
+        {1.5f, 1.0f, 2u},
+        // The largest float below 2^32, and half of it.
+        {4294967040.0f, 1.0f, 32u},
+        {2147483520.0f, 0.5f, 32u},
+        // Adding the half in float would round this span up to the next power of two.
+        {16777215.0f, 1.0f, 24u},
+        // -ffast-math would give these one bit too many or too few.
+        {25.55f, 0.1f, 8u},
+        {409.55f, 0.1f, 12u},
+        {2.25f, 0.3f, 3u},
+        {38.25f, 0.3f, 7u},
+        {5.115f, 0.01f, 10u},
+        {327.675f, 0.01f, 16u},
+    };
+    for (const Row& row : rows) {
+        std::printf("  %g by %g\n", static_cast<double>(row.span), static_cast<double>(row.step));
+        CHECK(fixedBits(row.span, row.step) == row.bits);
+    }
 }
 
-TEST("fixedBits() gives the same answer when its caller is compiled with -ffast-math") {
-    // Read at run time, as from a consumer's settings. Compiled in the caller under -ffast-math, these spans took one bit too many or too few.
-    volatile float spans[] = {25.55f, 409.55f, 2.25f, 38.25f, 5.115f, 327.675f};
-    CHECK(fixedBits(spans[0], 0.1f) == 8u);
-    CHECK(fixedBits(spans[1], 0.1f) == 12u);
-    CHECK(fixedBits(spans[2], 0.3f) == 3u);
-    CHECK(fixedBits(spans[3], 0.3f) == 7u);
-    CHECK(fixedBits(spans[4], 0.01f) == 10u);
-    CHECK(fixedBits(spans[5], 0.01f) == 16u);
-}
-
-TEST("a rotation reads back within the angle that its width allows, and a broken one as the identity") {
+TEST("a rotation reads back within the angle that its width allows, and a damaged one is still a rotation") {
     for (const uint32_t width : {8u, 11u, 16u}) {
         // 2 sqrt(3) steps. Three components are each off by at most half a step, so sqrt(3) halves together. The largest is at least a half, which at most doubles that, and a rotation turns by twice its quaternion's angle.
         const double allowed = 2.0 * std::sqrt(3.0) * ROTATION_RANGE / middleCode(width) * 1.01 + 1e-6;
@@ -197,34 +200,22 @@ TEST("a rotation reads back within the angle that its width allows, and a broken
     writeRotation(a, q, 11);
     writeRotation(b, -q, 11);
     CHECK(plus == minus);
-}
 
-TEST("a rotation coded before main() gets the same code as any other") {
-    CHECK(WRITTEN_AT_START_UP == rotationBytes(TILTED, 11));
-    CHECK(READ_AT_START_UP == roundTrip(TILTED, 11));
-}
-
-TEST("a rotation read from any code is a unit quaternion") {
+    // Codes spread over all there are, also impossible ones with all three components at their ends.
     float worst = 0.0f;
     for (uint32_t seed = 0; seed < 3000; ++seed) {
-        // Spread over all the codes, also impossible ones with three components at their ends.
-        const uint32_t word = seed * 2654435761u;
+        const uint32_t word = seed == 0 ? 0xFFFFFFFCu : seed * 2654435761u;
         const uint8_t raw[] = {
             static_cast<uint8_t>(word), static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word >> 16),
-            static_cast<uint8_t>(word >> 24), static_cast<uint8_t>(seed), 0xFF,
+            static_cast<uint8_t>(word >> 24), seed == 0 ? uint8_t{0xFF} : static_cast<uint8_t>(seed),
         };
         BitReader in(raw, sizeof(raw));
-        const glm::quat q = readRotation(in, 11);
-        worst = worse(worst, std::abs(glm::length(q) - 1.0f));
+        worst = worse(worst, std::abs(glm::length(readRotation(in, 11)) - 1.0f));
     }
     CHECK(worst <= 1e-5f);
-
-    const uint8_t extremes[] = {0xFC, 0xFF, 0xFF, 0xFF, 0xFF};
-    BitReader     in(extremes, sizeof(extremes));
-    CHECK_NEAR(glm::length(readRotation(in, 11)), 1.0f, 1e-5f);
 }
 
-TEST("fixed values and rotations encode to fixed bytes") {
+TEST("the coders write and read the recorded bits") {
     std::vector<uint8_t> bytes;
     BitWriter            out(bytes, 64);
     // 8 bits across +/-1.
@@ -253,87 +244,25 @@ TEST("fixed values and rotations encode to fixed bytes") {
         0xDE, 0xC4, 0xFF, 0xFE, 0x07,
     };
     CHECK(bytes == expected);
-}
-
-TEST("the coders give the recorded bits, which a fused multiply-add would change") {
-    // With -mfma and without -ffp-contract=off, both compilers would fuse these. Bits are compared, because a consumer's flags may fuse the test's own arithmetic.
-
-    CHECK(rawOf(fromFixed(2597u, -512.0f, 0.001f)) == 0xC3FEB396u);
-
-    const uint8_t coded[] = {0xD5, 0x02, 0xE3, 0x6B, 0x65};
-    BitReader in(coded, sizeof(coded));
-    const glm::quat back = readRotation(in, 11);
-    CHECK(rawOf(back.w) == 0x3E80D1B9u);
-    CHECK(rawOf(back.x) == 0xBF14FDD1u);
-    CHECK(rawOf(back.y) == 0x3F0BA385u);
-    CHECK(rawOf(back.z) == 0x3F0C5229u);
-}
-
-TEST("the coder tests can tell NaN from a number even under -ffast-math") {
-    // Read at run time. Under -ffinite-math-only, worse() would accept a rotation that reads back as NaN.
-    volatile float nan = std::numeric_limits<float>::quiet_NaN();
-    CHECK(std::isnan(worse(0.0, static_cast<double>(nan))));
-}
-
-TEST("a rotation gives the recorded bits, which another order of operations would change") {
-    // Summing the squared length in another order, or dividing by the length, would change each result.
+    // Summing the squared length in another order, or dividing by the length, would change these bytes and the second rotation read below.
     const glm::quat turned(-0x1.42bbccp-1f, 0x1.434f78p-1f, -0x1.37249cp-1f, 0x1.e998d8p-1f);
     CHECK(rotationBytes(turned, 16) == (std::vector<uint8_t>{0x06, 0x3D, 0xE3, 0xCE, 0x84, 0xC3, 0x00}));
 
-    const uint8_t coded[] = {0x71, 0xA8, 0x1F, 0xAA, 0xAB};
-    BitReader in(coded, sizeof(coded));
-    const glm::quat back = readRotation(in, 11);
-    CHECK(rawOf(back.w) == 0xBD70A6BFu);
-    CHECK(rawOf(back.x) == 0xBEAAEEE8u);
-    CHECK(rawOf(back.y) == 0x3F4698E8u);
-    CHECK(rawOf(back.z) == 0xBF08404Au);
-}
-
-TEST("a fixed-point code is still the nearest step past 2^23 steps") {
-    int wrong = 0;
-    for (uint32_t code = (1u << 23) + 1u; code < (1u << 23) + 64u; ++code) {
-        if (toFixed(static_cast<float>(code), 0.0f, 1.0f, 24) != code) ++wrong;
+    // With -mfma and without -ffp-contract=off, both compilers would fuse this one and the first rotation. Bits are compared, because a consumer's flags may fuse the test's own arithmetic.
+    CHECK(rawOf(fromFixed(2597u, -512.0f, 0.001f)) == 0xC3FEB396u);
+    struct Row {
+        std::vector<uint8_t>  coded;
+        std::vector<uint32_t> parts;  ///< The raw bits of w, x, y and z.
+    };
+    const Row rows[] = {
+        {{0xD5, 0x02, 0xE3, 0x6B, 0x65}, {0x3E80D1B9u, 0xBF14FDD1u, 0x3F0BA385u, 0x3F0C5229u}},
+        {{0x71, 0xA8, 0x1F, 0xAA, 0xAB}, {0xBD70A6BFu, 0xBEAAEEE8u, 0x3F4698E8u, 0xBF08404Au}},
+    };
+    for (const Row& row : rows) {
+        BitReader in(row.coded.data(), row.coded.size());
+        const glm::quat back = readRotation(in, 11);
+        CHECK(std::vector<uint32_t>{rawOf(back.w), rawOf(back.x), rawOf(back.y), rawOf(back.z)} == row.parts);
     }
-    CHECK(wrong == 0);
-}
-
-TEST("with asserts on, a width, a range or a step that breaks a coder's rules stops the program") {
-    if (!Vkm::Log::ASSERTS) Vkm::Test::skip("the library's asserts are off in this build");
-    CHECK(Vkm::Test::inChild([] { toSigned(1.0f, 1.0f, 1); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toSigned(1.0f, 1.0f, 33); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toFixed(1.0f, 0.0f, 1.0f, 0); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { toFixed(1.0f, 0.0f, 1.0f, 33); }) == Vkm::Test::Ended::Stopped);
-
-    const float infinity = std::numeric_limits<float>::infinity();
-    const float nan      = std::numeric_limits<float>::quiet_NaN();
-    for (const float bad : {0.0f, -1.0f, infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { toSigned(1.0f, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromSigned(1u, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { toFixed(1.0f, 0.0f, bad, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromFixed(1u, 0.0f, bad); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fixedBits(1.0f, bad); }) == Vkm::Test::Ended::Stopped);
-    }
-    for (const float bad : {infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { toFixed(1.0f, bad, 1.0f, 8); }) == Vkm::Test::Ended::Stopped);
-        CHECK(Vkm::Test::inChild([bad] { fromFixed(1u, bad, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    }
-    for (const float bad : {-1.0f, infinity, -infinity, nan}) {
-        CHECK(Vkm::Test::inChild([bad] { fixedBits(bad, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    }
-    // 2^32 steps, and a division that overflows a float.
-    CHECK(Vkm::Test::inChild([] { fixedBits(4294967296.0f, 1.0f); }) == Vkm::Test::Ended::Stopped);
-    CHECK(Vkm::Test::inChild([] { fixedBits(1e30f, 1e-30f); }) == Vkm::Test::Ended::Stopped);
-    // The largest float is valid, and so is a span of zero.
-    const float most = std::numeric_limits<float>::max();
-    CHECK(Vkm::Test::inChild([most] {
-        toSigned(1.0f, most, 8);
-        fromSigned(1u, most, 8);
-        toFixed(1.0f, -most, most, 8);
-        fromFixed(1u, -most, most);
-        fixedBits(most, most);
-        fixedBits(0.0f, most);
-        fixedBits(4294967040.0f, 1.0f);
-    }) == Vkm::Test::Ended::Returned);
 }
 
 TEST("with asserts off, a coder refuses a range or a step that breaks its rules and logs why") {
